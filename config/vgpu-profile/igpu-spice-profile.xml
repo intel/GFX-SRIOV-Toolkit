@@ -1,4 +1,6 @@
 <?xml version="1.0" encoding="UTF-8"?>
+<!-- SPDX-License-Identifier: MIT -->
+<!-- Copyright (c) 2026 Intel Corporation -->
 <!-- Total System Resources for iGPU (SPICE profile) -->
 <!--
     Total GGTT Size: 4G

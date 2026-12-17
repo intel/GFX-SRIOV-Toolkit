@@ -242,4 +242,4 @@ sudo ./scripts/provision-sriov.sh -n 4
 
 ## License
 
-See `../license.md`.
+See `../LICENSE.md`.

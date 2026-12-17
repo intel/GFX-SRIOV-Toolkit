@@ -1,4 +1,6 @@
 #!/bin/bash
+# SPDX-License-Identifier: MIT
+# Copyright (c) 2026 Intel Corporation
 # Stop Flask app
 
 echo "Stopping SR-IOV VM Manager..."

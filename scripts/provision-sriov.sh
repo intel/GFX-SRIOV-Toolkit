@@ -14,7 +14,7 @@
 # Usage:
 #   ./provision-sriov.sh -n <num_vfs> [-s <scheduler>]
 #
-# Version: 2.3
+# Version: 1.6
 ################################################################################
 
 set -e
@@ -48,6 +48,7 @@ PCI_SYSFS=""
 DRI_CARD=""
 GT_PATH=""
 GT1_PATH=""  # Optional secondary GT (gt1)
+GT1_RESOURCE_SUBPATH=""  # Extra subdir for GT1 resource files: "" for xe, "gt1" for i915
 GPU_DRIVER=""  # Detected driver: "xe" or "i915"
 RESOURCE_SUBPATH=""  # Extra subdir for resource files: "" for xe, "gt0" for i915
 
@@ -74,25 +75,25 @@ ECC_MODE="off"
 
 # Print formatted header banner
 print_header() {
-    echo -e "${BLUE}========================================${NC}"
-    echo -e "${BLUE}  GPU SR-IOV Provisioning${NC}"
-    echo -e "${BLUE}========================================${NC}"
-    echo ""
+    echo -e "${BLUE}========================================${NC}" >&2
+    echo -e "${BLUE}  GPU SR-IOV Provisioning${NC}" >&2
+    echo -e "${BLUE}========================================${NC}" >&2
+    echo "" >&2
 }
 
 # Print success message with checkmark
 print_success() {
-    echo -e "${GREEN}✓${NC} $1"
+    echo -e "${GREEN}✓${NC} $1" >&2
 }
 
 # Print error message with X mark
 print_error() {
-    echo -e "${RED}✗${NC} $1"
+    echo -e "${RED}✗${NC} $1" >&2
 }
 
 # Print info message with info icon
 print_info() {
-    echo -e "${YELLOW}ℹ${NC} $1"
+    echo -e "${YELLOW}ℹ${NC} $1" >&2
 }
 
 # Get scheduler profile names from XML config for help text
@@ -182,6 +183,35 @@ check_debugfs() {
     if [ ! -d "/sys/kernel/debug" ]; then
         print_error "debugfs not mounted"
         print_info "Mount it with: mount -t debugfs none /sys/kernel/debug"
+        exit 1
+    fi
+}
+
+# --- Running VM Checks ---
+
+# Abort if any VM is running: toggling sriov_numvfs or removing VF quotas while
+# a VF is passed through to a live guest can hang or crash the host.
+check_no_vms_running() {
+    local running_vms=()
+
+    local pid
+    for pid in $(pgrep -f 'qemu-system' 2>/dev/null); do
+        local vm_name
+        vm_name=$(tr '\0' '\n' < "/proc/${pid}/cmdline" 2>/dev/null | awk '/^-name$/{getline; print; exit}')
+        running_vms+=("${vm_name:-pid ${pid}}")
+    done
+
+    if command -v virsh &>/dev/null; then
+        local vm
+        while IFS= read -r vm; do
+            [ -n "$vm" ] && running_vms+=("${vm} (libvirt)")
+        done < <(virsh -c qemu:///system list --state-running --name 2>/dev/null)
+    fi
+
+    if [ ${#running_vms[@]} -gt 0 ]; then
+        print_error "Cannot modify SR-IOV configuration while VM(s) are running: ${running_vms[*]}"
+        print_info "Changing VF count or disabling SR-IOV while a VF is passed through to a running VM can crash the host"
+        print_info "Stop the VM(s) first, then re-run this script"
         exit 1
     fi
 }
@@ -362,12 +392,19 @@ detect_intel_gpu() {
     GT_PATH=$(detect_gt_path "$DRI_CARD")
     print_info "Using ${GPU_DRIVER} GT path: ${GT_PATH}"
 
-    # Check for secondary GT (gt1) - xe only
+    # Check for secondary GT (gt1)
     if [ "$GPU_DRIVER" = "xe" ]; then
         local base_path="${GPU_BASE_PATH}/${DRI_CARD}"
         if [ -d "${base_path}/gt1" ]; then
             GT1_PATH="${base_path}/gt1"
             print_info "Found secondary GT: ${GT1_PATH}"
+        fi
+    else
+        # i915: gt1 (e.g. media GT) is a subdir under the same prelim_iov tree, not a separate base path
+        if [ -d "${GT_PATH}/$(detect_pf_path "$GT_PATH")/gt1" ]; then
+            GT1_PATH="$GT_PATH"
+            GT1_RESOURCE_SUBPATH="gt1"
+            print_info "Found secondary GT: gt1 (under ${GT_PATH})"
         fi
     fi
 }
@@ -499,11 +536,11 @@ disable_sriov() {
         local device_id
         device_id=$(sed 's/0x//' < "${PCI_SYSFS}/device")
         [ -f "/sys/bus/pci/drivers/vfio-pci/remove_id" ] && \
-            echo "8086 ${device_id}" > /sys/bus/pci/drivers/vfio-pci/remove_id 2>/dev/null
+            { echo "8086 ${device_id}" > /sys/bus/pci/drivers/vfio-pci/remove_id 2>/dev/null || true; }
     fi
 
     # Unload vfio-pci module
-    lsmod | grep -q vfio_pci && rmmod vfio-pci 2>/dev/null
+    lsmod | grep -q vfio_pci && { rmmod vfio-pci 2>/dev/null || true; }
 
     # Clear PF spare allocations
     local pf_path
@@ -513,8 +550,27 @@ disable_sriov() {
     # Also clear secondary GT if present
     if [ -n "$GT1_PATH" ]; then
         local pf1_path
-        pf1_path="${GT1_PATH}/$(detect_pf_path "$GT1_PATH")${RESOURCE_SUBPATH:+/${RESOURCE_SUBPATH}}"
+        pf1_path="${GT1_PATH}/$(detect_pf_path "$GT1_PATH")${GT1_RESOURCE_SUBPATH:+/${GT1_RESOURCE_SUBPATH}}"
         [ -d "${pf1_path}" ] && clear_pf_spare "$pf1_path"
+    fi
+}
+
+# Restore PF auto-provisioning (left disabled from a prior disable/clear cycle); if still off when
+# VFs are enabled, Windows VF guest drivers fail to initialize (yellow-bang/Code 43)
+# This attribute only exists on i915 (prelim_iov); xe has no equivalent.
+enable_pf_auto_provisioning() {
+    [ "$GPU_DRIVER" = "i915" ] || return 0
+
+    local gt_path=${1:-$GT_PATH}
+    local pf_path="${gt_path}/$(detect_pf_path "$gt_path")"
+    local auto_prov_file="${pf_path}/auto_provisioning"
+
+    [ -f "$auto_prov_file" ] || return 0
+
+    if echo 1 > "$auto_prov_file" 2>/dev/null; then
+        print_success "Re-enabled PF auto-provisioning (${auto_prov_file})"
+    else
+        print_error "Failed to re-enable PF auto-provisioning at ${auto_prov_file}"
     fi
 }
 
@@ -528,6 +584,12 @@ enable_vfs() {
     if [ -f "${PCI_SYSFS}/sriov_drivers_autoprobe" ]; then
         echo 0 > "${PCI_SYSFS}/sriov_drivers_autoprobe" 2>/dev/null || true
         print_info "Disabled driver autoprobe for VFs"
+    fi
+
+    # Ensure PF auto-provisioning is on before VFs come up, regardless of prior disable state
+    enable_pf_auto_provisioning "$GT_PATH"
+    if [ -n "$GT1_PATH" ] && [ "$GT1_PATH" != "$GT_PATH" ]; then
+        enable_pf_auto_provisioning "$GT1_PATH"
     fi
 
     # Enable VFs
@@ -604,11 +666,22 @@ enable_vfs() {
 
 # --- Helper Functions ---
 
+# Check the attribute's real owner-write bit via stat, since `[ -w file ]` is
+# useless here: as root, access(2) always reports W_OK regardless of mode bits.
+attr_is_writable() {
+    local f=$1
+    [ -f "$f" ] || return 1
+    local owner_bits
+    owner_bits=$(stat -c '%a' "$f" 2>/dev/null) || return 1
+    (( (8#${owner_bits:0:1} & 2) != 0 ))
+}
+
 # Helper to write VF quota value if different from current
 write_vf_quota() {
     local vf_path=$1 file=$2 value=$3
 
-    [ ! -f "${vf_path}/${file}" ] && return 0
+    # Some attrs (e.g. ggtt_quota) are kernel-forced read-only on GT_MEDIA (gt1)
+    attr_is_writable "${vf_path}/${file}" || return 0
 
     local current
     current=$(cat "${vf_path}/${file}" 2>/dev/null || echo "0")
@@ -624,7 +697,8 @@ write_vf_quota() {
 write_pf_spare() {
     local pf_path=$1 resource=$2 value=$3 display_value=$4
 
-    [ ! -f "${pf_path}/${resource}_spare" ] && return 0
+    # Some attrs (e.g. ggtt_spare) are kernel-forced read-only on GT_MEDIA (gt1)
+    attr_is_writable "${pf_path}/${resource}_spare" || return 0
     [ "$value" -eq 0 ] && return 0
 
     echo "$value" > "${pf_path}/${resource}_spare" 2>/dev/null && echo "$display_value"
@@ -638,23 +712,24 @@ clear_pf_spare() {
 
     local cleared_resources=()
 
+    # Some attrs (e.g. ggtt_spare) are kernel-forced read-only on GT_MEDIA (gt1)
     # Reset GGTT spare to 0
-    if [ -f "${pf_path}/ggtt_spare" ]; then
+    if attr_is_writable "${pf_path}/ggtt_spare"; then
         echo "67108864" > "${pf_path}/ggtt_spare" 2>/dev/null && cleared_resources+=("ggtt=67108864")
     fi
 
     # Reset LMEM spare to 0
-    if [ -f "${pf_path}/lmem_spare" ]; then
+    if attr_is_writable "${pf_path}/lmem_spare"; then
         echo "0" > "${pf_path}/lmem_spare" 2>/dev/null && cleared_resources+=("lmem=0")
     fi
 
     # Reset contexts spare to 0
-    if [ -f "${pf_path}/contexts_spare" ]; then
+    if attr_is_writable "${pf_path}/contexts_spare"; then
         echo "256" > "${pf_path}/contexts_spare" 2>/dev/null && cleared_resources+=("contexts=256")
     fi
 
     # Reset doorbells spare to 0
-    if [ -f "${pf_path}/doorbells_spare" ]; then
+    if attr_is_writable "${pf_path}/doorbells_spare"; then
         echo "0" > "${pf_path}/doorbells_spare" 2>/dev/null && cleared_resources+=("doorbells=0")
     fi
 
@@ -665,6 +740,18 @@ clear_pf_spare() {
 
 # --- VF Resource Management ---
 
+# Zero out the quota files under a single VF resource directory
+clear_vf_quota_files() {
+    local vf_path=$1
+    [ ! -d "$vf_path" ] && return 0
+
+    # Some attrs (e.g. ggtt_quota) are kernel-forced read-only on GT_MEDIA (gt1)
+    local file
+    for file in ggtt_quota lmem_quota contexts_quota doorbells_quota; do
+        attr_is_writable "${vf_path}/${file}" && echo "0" > "${vf_path}/${file}" 2>/dev/null
+    done
+}
+
 # Clear all VF resource quotas
 clear_all_vf_quotas() {
     local current_vfs
@@ -673,20 +760,30 @@ clear_all_vf_quotas() {
 
     print_info "Clearing VF resource quotas for ${current_vfs} VFs..."
 
-    # Clear quotas for both GT0 and GT1 (if present) in one loop
+    # Clear quotas for both GT0 and GT1 (if present), each using its own resource subpath
     for ((vf=1; vf<=current_vfs; vf++)); do
-        for gt_path in "$GT_PATH" ${GT1_PATH:+"$GT1_PATH"}; do
-            local vf_path="${gt_path}/${VF_SUBPATH}${vf}${RESOURCE_SUBPATH:+/${RESOURCE_SUBPATH}}"
-            [ ! -d "$vf_path" ] && continue
+        clear_vf_quota_files "${GT_PATH}/${VF_SUBPATH}${vf}${RESOURCE_SUBPATH:+/${RESOURCE_SUBPATH}}"
 
-            if [ -f "$vf_path/ggtt_quota" ]; then echo "0" > "$vf_path/ggtt_quota" 2>/dev/null; fi
-            if [ -f "$vf_path/lmem_quota" ]; then echo "0" > "$vf_path/lmem_quota" 2>/dev/null; fi
-            if [ -f "$vf_path/contexts_quota" ]; then echo "0" > "$vf_path/contexts_quota" 2>/dev/null; fi
-            if [ -f "$vf_path/doorbells_quota" ]; then echo "0" > "$vf_path/doorbells_quota" 2>/dev/null; fi
-        done
+        if [ -n "$GT1_PATH" ]; then
+            clear_vf_quota_files "${GT1_PATH}/${VF_SUBPATH}${vf}${GT1_RESOURCE_SUBPATH:+/${GT1_RESOURCE_SUBPATH}}"
+        fi
     done
 
     print_success "Cleared resource quotas for ${current_vfs} VFs"
+}
+
+# Run a provisioning function against GT1's context (path + resource subpath). No-op if no GT1.
+run_on_gt1() {
+    [ -z "$GT1_PATH" ] && return 0
+
+    local saved_gt_path="$GT_PATH" saved_resource_subpath="$RESOURCE_SUBPATH"
+    GT_PATH="$GT1_PATH"
+    RESOURCE_SUBPATH="$GT1_RESOURCE_SUBPATH"
+    "$@"
+    local rc=$?
+    GT_PATH="$saved_gt_path"
+    RESOURCE_SUBPATH="$saved_resource_subpath"
+    return $rc
 }
 
 # Configure PF resources with specified spare allocations
@@ -791,6 +888,7 @@ done
 
 # Validate prerequisites
 check_root
+check_no_vms_running
 
 # Detect or validate GPU device
 if [ -z "$PCI_DEVICE" ]; then
@@ -809,12 +907,19 @@ else
     GT_PATH=$(detect_gt_path "$DRI_CARD")
     print_info "Using ${GPU_DRIVER} IOV path: ${GT_PATH}"
 
-    # Check for secondary GT (gt1) - xe only
+    # Check for secondary GT (gt1)
     if [ "$GPU_DRIVER" = "xe" ]; then
         base_path="${GPU_BASE_PATH}/${DRI_CARD}"
         if [ -d "${base_path}/gt1" ]; then
             GT1_PATH="${base_path}/gt1"
             print_info "Found secondary GT: ${GT1_PATH}"
+        fi
+    else
+        # i915: gt1 (e.g. media GT) is a subdir under the same prelim_iov tree, not a separate base path
+        if [ -d "${GT_PATH}/$(detect_pf_path "$GT_PATH")/gt1" ]; then
+            GT1_PATH="$GT_PATH"
+            GT1_RESOURCE_SUBPATH="gt1"
+            print_info "Found secondary GT: gt1 (under ${GT_PATH})"
         fi
     fi
 fi
@@ -839,7 +944,7 @@ fi
 
 # Load configuration
 parse_config_from_xml "$NUM_VFS" "$SCHEDULER_PROFILE" || exit 1
-echo ""
+echo "" >&2
 
 # Cleanup existing VFs if any by calling disable_sriov
 if [ -f "${PCI_SYSFS}/sriov_numvfs" ]; then
@@ -851,7 +956,7 @@ if [ -f "${PCI_SYSFS}/sriov_numvfs" ]; then
         pf_path="${GT_PATH}/$(detect_pf_path "$GT_PATH")${RESOURCE_SUBPATH:+/${RESOURCE_SUBPATH}}"
         [ -d "${pf_path}" ] && clear_pf_spare "$pf_path"
         if [ -n "$GT1_PATH" ]; then
-            pf1_path="${GT1_PATH}/$(detect_pf_path "$GT1_PATH")${RESOURCE_SUBPATH:+/${RESOURCE_SUBPATH}}"
+            pf1_path="${GT1_PATH}/$(detect_pf_path "$GT1_PATH")${GT1_RESOURCE_SUBPATH:+/${GT1_RESOURCE_SUBPATH}}"
             [ -d "${pf1_path}" ] && clear_pf_spare "$pf1_path"
         fi
     fi
@@ -865,16 +970,13 @@ if [ "$GPU_DRIVER" = "i915" ]; then
 else
     provision_pf_resources
     if [ -n "$GT1_PATH" ]; then
-        saved_gt_path="$GT_PATH"
-        GT_PATH="$GT1_PATH"
-        provision_pf_resources
-        GT_PATH="$saved_gt_path"
+        run_on_gt1 provision_pf_resources
         print_success "PF resources configured for gt1"
     fi
-    echo ""
+    echo "" >&2
     enable_vfs "${NUM_VFS}"
 fi
-echo ""
+echo "" >&2
 
 # Provision VF resources
 print_info "Provisioning ${NUM_VFS} VFs with resources:"
@@ -884,27 +986,28 @@ else
     print_info "  GGTT: $((GGTT_BYTES / 1024 / 1024)) MiB | Contexts: ${CONTEXTS} | Doorbells: ${DOORBELLS}"
 fi
 print_info "  Exec Quantum: ${EXEC_QUANTUM} ms | Preempt Timeout: ${PREEMPT_TIMEOUT} us"
-echo ""
+echo "" >&2
 
 for ((i=1; i<=NUM_VFS; i++)); do
     provision_single_vf "${i}" && print_success "VF${i} provisioned on gt0" || exit 1
 
     if [ -n "$GT1_PATH" ]; then
-        saved_gt_path="$GT_PATH"
-        GT_PATH="$GT1_PATH"
-        provision_single_vf "${i}" && print_success "VF${i} provisioned on gt1" || exit 1
-        GT_PATH="$saved_gt_path"
+        run_on_gt1 provision_single_vf "${i}" && print_success "VF${i} provisioned on gt1" || exit 1
     fi
 done
 
 # i915: set PF spare AFTER VF quotas (kernel reserves from available pool on PF spare write)
 if [ "$GPU_DRIVER" = "i915" ]; then
-    echo ""
+    echo "" >&2
     provision_pf_resources
+    if [ -n "$GT1_PATH" ]; then
+        run_on_gt1 provision_pf_resources
+        print_success "PF resources configured for gt1"
+    fi
 fi
 
 # Summary
-echo ""
+echo "" >&2
 print_success "SR-IOV provisioning completed!"
 print_info "Profile: ${VF_PROFILE} | Scheduler: ${SCHEDULER_PROFILE} | ECC: ${ECC_MODE} | VFs: ${NUM_VFS} | Device: ${PCI_DEVICE} (card${DRI_CARD})"
 print_info "VF devices are ready for VM passthrough via vfio-pci"

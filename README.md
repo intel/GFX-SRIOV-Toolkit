@@ -7,7 +7,7 @@ The toolkit includes automation scripts for configuring SR-IOV virtual functions
 
 ## License
 
-See [license.md](license.md) (MIT).
+See [LICENSE.md](LICENSE.md) (MIT).
 
 ## Supported Platforms
 
@@ -92,6 +92,8 @@ Run resource verification and pre-flight environment validation:
 sudo ./test-suite/read-sriov-resources.sh
 sudo ./test-suite/validate-environment.sh
 ```
+
+> **Graphical interface available:** Use the [Web UI](ui/README.md) to provision SR-IOV, create VMs, and manage their lifecycle instead of the CLI steps above.
 
 ## Documentation References
 

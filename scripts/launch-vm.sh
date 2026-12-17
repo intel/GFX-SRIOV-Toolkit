@@ -234,15 +234,31 @@ build_vm_connector_arg() {
     echo "connectors.${connector_index}=${connector_name}"
 }
 
+# Find the Intel GPU physical function (PF) that owns SR-IOV VFs, by sysfs
+# vendor/class/sriov_numvfs -- same detection basis as provision-sriov.sh.
+get_intel_gpu_pf() {
+    local device
+    for device in /sys/bus/pci/devices/*; do
+        [[ -f "${device}/vendor" ]] || continue
+        [[ "$(cat "${device}/vendor" 2>/dev/null)" == "0x8086" ]] || continue
+        [[ -f "${device}/class" ]] || continue
+        [[ "$(cat "${device}/class" 2>/dev/null)" == 0x03* ]] || continue
+        [[ -f "${device}/sriov_numvfs" ]] || continue
+        basename "$device"
+        return 0
+    done
+    return 1
+}
+
+# Resolve the PCI BDF for VF number vm_id (1-based) via the PF's virtfn<N-1> symlink.
 get_gpu_vf_device() {
-    # Pattern: 45:00.0, 45:00.1, ..., 45:03.0
-    # Assume vm_id is an integer index into the list of available devices
     local vm_id="$1"
-    # Get all matching VGA devices from lspci output (with domain prefix)
-    mapfile -t vga_devices < <(lspci -D | grep -i 'vga' | grep -i intel | awk '{print $1}')
-    # Return the device corresponding to vm_id index
-    if [[ $vm_id -ge 0 && $vm_id -lt ${#vga_devices[@]} ]]; then
-        echo "${vga_devices[$vm_id]}"
+    local pf_bdf
+    pf_bdf=$(get_intel_gpu_pf) || { echo ""; return 0; }
+
+    local virtfn_link="/sys/bus/pci/devices/${pf_bdf}/virtfn$((vm_id - 1))"
+    if [[ -L "$virtfn_link" ]]; then
+        basename "$(readlink -f "$virtfn_link")"
     else
         echo ""
     fi
@@ -542,8 +558,8 @@ build_cputune_xml() {
 # Generate a complete libvirt domain XML for one VM and write it to stdout.
 #
 # IDV display options that libvirt's <graphics type="gtk"> does not expose
-# natively (show-fps, hw-cursor, connector routing) are forwarded via
-# <qemu:commandline>. SPICE modes use native libvirt graphics elements and
+# natively (show-fps, hw-cursor, keep-aspect-ratio, connector routing) are
+# forwarded via <qemu:commandline>. SPICE modes use native libvirt graphics elements and
 # are fully visible/manageable through virt-manager.
 generate_domain_xml() {
     local vm_id="$1"
@@ -566,7 +582,7 @@ generate_domain_xml() {
 
     # -- Display configuration --
     local xml_fullscreen xml_show_fps xml_max_outputs xml_blob
-    local xml_hw_cursor xml_input xml_render_sync display_mode spice_port connectors_arg
+    local xml_hw_cursor xml_input xml_render_sync xml_keep_aspect_ratio display_mode spice_port connectors_arg
     xml_fullscreen=$(get_vm_display_value "fullscreen"   "$vm_id" "$xml_file")
     xml_show_fps=$(get_vm_display_value "show_fps"       "$vm_id" "$xml_file")
     xml_max_outputs=$(get_vm_display_value "max_outputs" "$vm_id" "$xml_file")
@@ -574,6 +590,7 @@ generate_domain_xml() {
     xml_hw_cursor=$(get_vm_display_value "hw_cursor"     "$vm_id" "$xml_file")
     xml_input=$(get_vm_display_value "input"             "$vm_id" "$xml_file")
     xml_render_sync=$(get_vm_display_value "render_sync" "$vm_id" "$xml_file")
+    xml_keep_aspect_ratio=$(get_vm_display_value "keep_aspect_ratio" "$vm_id" "$xml_file")
     display_mode=$(get_vm_display_value "display_mode"   "$vm_id" "$xml_file")
     spice_port=$(get_vm_display_value "spice_port"       "$vm_id" "$xml_file")
     connectors_arg=$(build_vm_connector_arg "$vm_id" "$xml_file")
@@ -601,6 +618,7 @@ generate_domain_xml() {
     xml_render_sync=$(normalize_bool "$xml_render_sync" "false")
     xml_hw_cursor=$(normalize_on_off "$xml_hw_cursor" "on")
     xml_input=$(normalize_on_off "$xml_input" "on")
+    xml_keep_aspect_ratio=$(normalize_on_off "$xml_keep_aspect_ratio" "off")
     [[ -z "$xml_max_outputs" || ! "$xml_max_outputs" =~ ^[0-9]+$ || "$xml_max_outputs" -lt 1 ]] && xml_max_outputs="1"
 
     local fullscreen_flag; fullscreen_flag=$(bool_to_on_off "$xml_fullscreen")
@@ -718,6 +736,7 @@ ${qemu_override_props}
         idv)
             local display_opts="gtk,gl=on,input=${xml_input},full-screen=${fullscreen_flag},show-fps=${show_fps_flag}"
             [[ "${qemu_major_version:-0}" -lt 10 ]] && display_opts+=",hw-cursor=${xml_hw_cursor}"
+            [[ "${qemu_major_version:-0}" -ge 10 ]] && display_opts+=",keep-aspect-ratio=${xml_keep_aspect_ratio}"
             [[ -n "$connectors_arg" ]] && display_opts+=",${connectors_arg}"
             # IDV uses a local GTK window; gl=on requires DRM access — QEMU runs as
             # root via qemu.conf so DRI render nodes are accessible.
@@ -1307,6 +1326,14 @@ main() {
                 exit 1
             fi
 
+            # Resolve the VF PCI device now so a missing/un-provisioned VF fails
+            # clearly instead of passing an empty/invalid host= to QEMU later.
+            gpu_vf_device=$(get_gpu_vf_device "$id")
+            if [[ -z "$gpu_vf_device" ]]; then
+                echo -e "${RED}Error: no VF${id} found for VM ID $id. Ensure provision-sriov.sh was run with -n >= ${id}.${NC}"
+                exit 1
+            fi
+
             # Bootloader configuration (OVMF for UEFI boot)
             guest_hint="${name,,} ${disk_path,,} ${description,,}"
             local disk_base="${disk_path%.*}"
@@ -1400,6 +1427,7 @@ main() {
             local xml_hw_cursor
             local xml_input
             local xml_render_sync
+            local xml_keep_aspect_ratio
             local connectors_arg
             local display_mode
             local display_mode_normalized
@@ -1410,6 +1438,7 @@ main() {
             local show_fps_flag
             local hw_cursor_flag
             local input_flag
+            local keep_aspect_ratio_flag
             spice_args=()
 
             xml_fullscreen=$(get_vm_display_value "fullscreen" "$id" "$xml_file")
@@ -1419,6 +1448,7 @@ main() {
             xml_hw_cursor=$(get_vm_display_value "hw_cursor" "$id" "$xml_file")
             xml_input=$(get_vm_display_value "input" "$id" "$xml_file")
             xml_render_sync=$(get_vm_display_value "render_sync" "$id" "$xml_file")
+            xml_keep_aspect_ratio=$(get_vm_display_value "keep_aspect_ratio" "$id" "$xml_file")
             display_mode=$(get_vm_display_value "display_mode" "$id" "$xml_file")
             spice_port=$(get_vm_display_value "spice_port" "$id" "$xml_file")
             connectors_arg=$(build_vm_connector_arg "$id" "$xml_file")
@@ -1443,6 +1473,7 @@ main() {
             xml_render_sync=$(normalize_bool "$xml_render_sync" "false")
             xml_hw_cursor=$(normalize_on_off "$xml_hw_cursor" "on")
             xml_input=$(normalize_on_off "$xml_input" "on")
+            xml_keep_aspect_ratio=$(normalize_on_off "$xml_keep_aspect_ratio" "off")
             [[ -z "$xml_max_outputs" || ! "$xml_max_outputs" =~ ^[0-9]+$ || "$xml_max_outputs" -lt 1 ]] && xml_max_outputs="1"
 
             # USB tablet input: always for Ubuntu; for others only on single-monitor (max_outputs <= 1)
@@ -1455,6 +1486,7 @@ main() {
             show_fps_flag=$(bool_to_on_off "$xml_show_fps")
             hw_cursor_flag="$xml_hw_cursor"
             input_flag="$xml_input"
+            keep_aspect_ratio_flag="$xml_keep_aspect_ratio"
             display_mode_normalized="${display_mode,,}"
             [[ -z "$display_mode_normalized" ]] && display_mode_normalized="idv"
 
@@ -1477,7 +1509,7 @@ main() {
                 idv)
                     local idv_display_opts="gtk,input=${input_flag},gl=on,full-screen=${fullscreen_flag},show-fps=${show_fps_flag}"
                     [[ "${qemu_major_version:-0}" -lt 10 ]] && idv_display_opts+=",hw-cursor=${hw_cursor_flag}"
-                    [[ "${qemu_major_version:-0}" -ge 10 ]] && idv_display_opts+=",keep-aspect-ratio=off"
+                    [[ "${qemu_major_version:-0}" -ge 10 ]] && idv_display_opts+=",keep-aspect-ratio=${keep_aspect_ratio_flag}"
                     [[ -n "$connectors_arg" ]] && idv_display_opts+=",${connectors_arg}"
                     display_args=(-display "$idv_display_opts")
                     ;;
@@ -1553,7 +1585,7 @@ main() {
                 "${usb_tablet_args[@]}"
                 "${usb_args[@]}"
                 -drive file="${disk_path},format=${disk_format},cache=none"
-                -device "vfio-pci,host=$(get_gpu_vf_device "$id")"
+                -device "vfio-pci,host=${gpu_vf_device}"
                 "${net_args[@]}"
                 "${virtio_args[@]}"
                 "${display_args[@]}"
@@ -1561,6 +1593,7 @@ main() {
                 "${mem_args[@]}"
                 "${monitor_args[@]}"
                 "${qga_args[@]}"
+                -serial null
             )
 
             echo -e "${BLUE}QEMU command:${NC}"
