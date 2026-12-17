@@ -100,6 +100,15 @@ launch_instance() {
 	# wayland-egl backend still needs it openable to match the compositor's
 	# advertised main device, or it falls back to a legacy wl_drm auth path
 	# that fails (drmGetMagic EACCES) on the VF.
+	# Map the VF at its own path (not over the PF node, where only one device
+	# node can exist) and select it for rendering with DRI_PRIME.
+	local dri_prime="pci-${render_bdf//[:.]/_}"
+	# DRI_PRIME does not steer Level Zero/OpenCL (or OpenVINO on top of them).
+	# Inside the container the PF enumerates as GPU 0 and the VF as GPU 1, so
+	# pin them to GPU 1. Vulkan apps on Wayland may still default to the PF
+	# (the compositor's device); select the VF in the app if needed.
+	# VA-API/GStreamer/FFmpeg have no device env var and open renderD128 (the
+	# PF) by default; VF_RENDER_NODE tells media apps which node to use.
 	# Optional: add -e START_OPENBOX=1 when using a free display like :1.
 	# Optional: add -e FORCE_SOFTWARE_GL=1 to force llvmpipe software rendering.
 	local docker_run_cmd=(
@@ -107,7 +116,10 @@ launch_instance() {
 		--name "$container_name"
 		"${session_args[@]}"
 		--device "$pf_render_node:$pf_render_node"
-		--device "$vf_render_node:$pf_render_node"
+		--device "$vf_render_node:$vf_render_node"
+		-e DRI_PRIME="$dri_prime"
+		-e ZE_AFFINITY_MASK=1
+		-e VF_RENDER_NODE="$vf_render_node"
 		"$IMAGE_TAG"
 	)
 

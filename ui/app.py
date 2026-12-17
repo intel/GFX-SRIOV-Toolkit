@@ -9,11 +9,26 @@ import threading
 import time
 import shlex
 import socket
+import functools
 from flask import Flask, render_template, request, jsonify, Response
 from datetime import datetime
 import re
 
 app = Flask(__name__)
+
+
+def xauthority_env_arg():
+    """Return 'XAUTHORITY=<file> ' for sudo, or '' when no cookie file exists (xhost covers that case)."""
+    import glob
+    candidates = [
+        os.environ.get('XAUTHORITY'),
+        os.path.expanduser('~/.Xauthority'),
+        *sorted(glob.glob(f'/run/user/{os.getuid()}/.mutter-Xwaylandauth.*')),
+    ]
+    for path in candidates:
+        if path and os.path.isfile(path):
+            return f'XAUTHORITY={shlex.quote(path)} '
+    return ''
 
 # Configuration - Auto-detect libvirt-int path (parent directory of ui/)
 SCRIPT_DIR = os.path.dirname(os.path.abspath(__file__))
@@ -21,10 +36,18 @@ LIBVIRT_INT_PATH = os.path.dirname(SCRIPT_DIR)  # Parent directory of ui/
 PROVISION_SCRIPT = os.path.join(LIBVIRT_INT_PATH, "scripts", "provision-sriov.sh")
 CREATE_VM_UBUNTU = os.path.join(LIBVIRT_INT_PATH, "scripts", "create-vm-ubuntu.sh")
 CREATE_VM_WIN = os.path.join(LIBVIRT_INT_PATH, "scripts", "create-vm-win.sh")
-LAUNCH_VM_QEMU = os.path.join(LIBVIRT_INT_PATH, "scripts", "launch-vm.sh")
-# libvirt-based launches now go through launch-vm.sh --virsh (launch-vm-libvirt.sh was merged in)
-LAUNCH_VM_LIBVIRT = LAUNCH_VM_QEMU
-SETUP_LIBVIRT = os.path.join(LIBVIRT_INT_PATH, "scripts", "setup-libvirt.sh")
+# Launches both ways: direct QEMU by default, libvirt domains with --virsh.
+LAUNCH_VM_SCRIPT = os.path.join(LIBVIRT_INT_PATH, "scripts", "launch-vm.sh")
+LAUNCH_METHODS = ('qemu', 'libvirt')
+LIBVIRT_URI = 'qemu:///system'
+# Without an explicit URI a non-root UI process talks to qemu:///session and sees no domains.
+VIRSH = f"virsh --connect {LIBVIRT_URI}"
+# Mirrors VIRTIO_ISO_SEARCH_PATHS in scripts/create-vm-win.sh.
+VIRTIO_ISO_SEARCH_PATHS = (
+    '/data/vm-images/virtio-win.iso',
+    '/usr/share/virtio-win/virtio-win.iso',
+    '/var/lib/libvirt/images/virtio-win.iso',
+)
 CLONE_VM_SCRIPT = os.path.join(LIBVIRT_INT_PATH, "scripts", "clone-vm.sh")
 VM_CONFIG_MANAGER = os.path.join(LIBVIRT_INT_PATH, "scripts", "vm-config-manager.sh")
 # Single source of truth for VM entries: vm-config-manager.sh's default config
@@ -62,8 +85,12 @@ def get_next_operation_id():
         return f"op_{operation_id_counter}"
 
 
-def run_command_async(operation_id, command, description):
-    """Run a command asynchronously and track output"""
+def run_command_async(operation_id, command, description, on_success=None):
+    """Run a command asynchronously and track output.
+
+    on_success() runs after a zero exit and may return a follow-up operation id,
+    which is exposed as next_operation_id before the status flips to completed.
+    """
     operations[operation_id] = {
         'status': 'running',
         'description': description,
@@ -97,8 +124,18 @@ def run_command_async(operation_id, command, description):
 
             process.wait()
 
-            operations[operation_id]['status'] = 'completed' if process.returncode == 0 else 'failed'
-            operations[operation_id]['return_code'] = process.returncode
+            returncode = process.returncode
+            if returncode == 0 and on_success:
+                try:
+                    next_id = on_success()
+                    if next_id:
+                        operations[operation_id]['next_operation_id'] = next_id
+                except Exception as e:
+                    operations[operation_id]['output'].append(f"Error: {e}")
+                    returncode = 1
+
+            operations[operation_id]['status'] = 'completed' if returncode == 0 else 'failed'
+            operations[operation_id]['return_code'] = returncode
             operations[operation_id]['end_time'] = datetime.now().isoformat()
 
         except Exception as e:
@@ -323,7 +360,8 @@ def get_master_config_vms():
         for vm_el in root.findall('.//virtual_machines/vm'):
             vm = {'id': vm_el.get('id', '')}
             for tag in ('name', 'os_type', 'memory_size', 'cpu_cores', 'cpu_threads',
-                        'mac_address', 'disk_path', 'ssh_port', 'monitor_port', 'description'):
+                        'mac_address', 'disk_path', 'ssh_port', 'monitor_port', 'description',
+                        'launch_method'):
                 el = vm_el.find(tag)
                 vm[tag] = (el.text or '').strip() if el is not None and el.text else ''
             vms.append(vm)
@@ -382,6 +420,9 @@ def get_vm_list():
     # display_mode/spice_port for libvirt domains, harvested from their QEMU
     # child processes in the scan below and consumed by the libvirt block.
     libvirt_display = {}
+    # Running libvirt domains seen in ps (guest name -> pid), so they still show
+    # as libvirt when this user can't query qemu:///system.
+    libvirt_pids = {}
 
     # Check QEMU VMs (running only)
     try:
@@ -407,6 +448,7 @@ def get_vm_list():
                     guest_match = re.search(r'-name\s+guest=([^,\s]+)', line)
                     if guest_match:
                         libvirt_display[guest_match.group(1)] = get_libvirt_display_mode(line)
+                        libvirt_pids[guest_match.group(1)] = pid
                     continue
 
                 # Try to extract VM name from command line. launch-vm.sh (like
@@ -456,16 +498,10 @@ def get_vm_list():
     # Check libvirt VMs (all - running and stopped)
     try:
         # Use --name flag to get just names, which is more reliable
-        result = subprocess.run(
-            "virsh --connect qemu:///system list --all --name 2>/dev/null",
-            shell=True,
-            capture_output=True,
-            text=True,
-            timeout=5
-        )
+        listing = run_virsh("list --all --name")
 
         # Get names first
-        vm_names = [name.strip() for name in result.stdout.split('\n') if name.strip()]
+        vm_names = [name.strip() for name in (listing or '').split('\n') if name.strip()]
 
         # Get detailed info for each VM
         for vm_name in vm_names:
@@ -476,24 +512,10 @@ def get_vm_list():
                 continue
             try:
                 # Get state
-                state_result = subprocess.run(
-                    f"virsh --connect qemu:///system domstate {vm_name} 2>/dev/null",
-                    shell=True,
-                    capture_output=True,
-                    text=True,
-                    timeout=5
-                )
-                state = state_result.stdout.strip() if state_result.returncode == 0 else 'unknown'
+                state = (run_virsh(f"domstate {shlex.quote(vm_name)}") or '').strip() or 'unknown'
 
                 # Get domain ID if running
-                id_result = subprocess.run(
-                    f"virsh --connect qemu:///system domid {vm_name} 2>/dev/null",
-                    shell=True,
-                    capture_output=True,
-                    text=True,
-                    timeout=5
-                )
-                vm_id = id_result.stdout.strip() if id_result.returncode == 0 else '-'
+                vm_id = (run_virsh(f"domid {shlex.quote(vm_name)}") or '').strip() or '-'
 
                 display_mode, spice_port = libvirt_display.get(vm_name, (None, None))
 
@@ -519,6 +541,21 @@ def get_vm_list():
 
     except Exception as e:
         print(f"Error checking libvirt VMs: {e}")
+
+    for vm_name, pid in libvirt_pids.items():
+        if vm_name in seen_names:
+            continue
+        display_mode, spice_port = libvirt_display.get(vm_name, (None, None))
+        vms.append({
+            'name': vm_name,
+            'type': 'libvirt',
+            'pid': pid,
+            'id': '-',
+            'display_mode': display_mode,
+            'spice_port': spice_port,
+            'status': 'running'
+        })
+        seen_names.add(vm_name)
 
     # Check for VM disk images that exist but aren't tracked
     try:
@@ -553,10 +590,27 @@ def get_vm_list():
 
     # Attach OS type (windows/ubuntu) from the master XML config, matched by
     # name; fall back to guessing from the name for VMs not tracked there yet.
+    saved_methods = saved_launch_methods()
     for vm in vms:
         vm['os_type'] = os_type_map.get(vm['name']) or guess_os_type(vm['name'])
+        vm['launch_method'] = resolve_launch_method(vm['name'], vm['type'],
+                                                    saved=saved_methods.get(vm['name']))
+        # The installer always runs as a plain QEMU process; report the method it was created for.
+        creating = creating_vms.get(vm['name'])
+        if creating and operations.get(creating[0], {}).get('status') == 'running':
+            vm['installing'] = True
+            vm['launch_method'] = creating[1]
 
     return vms
+
+
+# States in which a VM still holds a GPU VF (or is mid-install on one).
+ACTIVE_VM_STATES = ('running', 'paused', 'pmsuspended', 'in shutdown')
+
+
+def get_active_vms():
+    return [vm for vm in get_vm_list()
+            if vm.get('installing') or vm.get('status') in ACTIVE_VM_STATES]
 
 
 @app.route('/')
@@ -564,6 +618,12 @@ def index():
     """Serve the main UI page"""
     ensure_master_config_ready()
     return render_template('index.html')
+
+
+@app.route('/api/system/cpu-count')
+def get_cpu_count():
+    """Lightweight stand-in for /api/system/info when only the core count is needed."""
+    return jsonify({'cpu_total_cores': os.cpu_count() or 256})
 
 
 @app.route('/api/system/memory')
@@ -894,7 +954,17 @@ def provision_sriov():
 
 @app.route('/api/sriov/disable', methods=['POST'])
 def disable_sriov():
-    """Disable SR-IOV"""
+    """Disable SR-IOV (refused while any VM is still active)"""
+    active = get_active_vms()
+    if active:
+        return jsonify({
+            'success': False,
+            'error': 'Shut down the running VMs before resetting SR-IOV: '
+                     + ', '.join(vm['name'] for vm in active),
+            'running_vms': [{'name': vm['name'], 'status': vm.get('status'),
+                             'launch_method': vm.get('launch_method')} for vm in active],
+        }), 409
+
     cmd = f"sudo {PROVISION_SCRIPT} --disable"
 
     operation_id = run_command_async(
@@ -927,6 +997,17 @@ def create_vm():
     iso_path = data.get('iso_path', '')
     disk_format = data.get('disk_format', 'raw')
     proxy = data.get('proxy', '')
+    launch_method = data.get('launch_method', 'qemu')
+    auto_launch = bool(data.get('auto_launch'))
+    virt_manager = bool(data.get('virt_manager')) and launch_method == 'libvirt'
+    virtio_iso = str(data.get('virtio_iso') or '').strip()
+
+    if launch_method not in LAUNCH_METHODS:
+        return jsonify({'success': False, 'error': f'Unknown launch method: {launch_method}'}), 400
+    if launch_method == 'libvirt':
+        libvirt = get_libvirt_status()
+        if not libvirt['ready']:
+            return jsonify({'success': False, 'error': libvirt['error']}), 400
 
     # Build the appropriate command based on OS type
     if os_type == 'ubuntu':
@@ -945,13 +1026,11 @@ def create_vm():
                          'Wait for an in-progress VM creation to finish.'
             }), 409
 
-        user_home = os.path.expanduser("~")
-        xauth_file = f"{user_home}/.Xauthority"
         # Allow root to use the X display, then run the script with DISPLAY/XAUTHORITY
         # passed explicitly through sudo so the internal `sudo -E qemu-system-x86_64`
         # inside the script can open the GTK window.
         cmd  = "xhost +local:root > /dev/null 2>&1 || true && "
-        cmd += f"sudo -E DISPLAY=:0 XAUTHORITY={shlex.quote(xauth_file)} {CREATE_VM_UBUNTU}"
+        cmd += f"sudo -E DISPLAY=:0 {xauthority_env_arg()}{CREATE_VM_UBUNTU}"
 
         # Only add -i flag if ISO path is provided
         # If not provided, the script will auto-download from default URL
@@ -967,7 +1046,8 @@ def create_vm():
         cmd += f" -m {shlex.quote(str(memory))}"
         cmd += f" -c {shlex.quote(str(cpus))}"
         cmd += f" --install-ssh-port {install_ssh_port}"
-        if disk_format == 'qcow2':
+        # launch-vm.sh --virsh expects the qcow2 image the create script builds for libvirt.
+        if disk_format == 'qcow2' or launch_method == 'libvirt':
             cmd += " --qcow2"
         # Optional proxy pass-through for apt/downloads inside the guest
         if proxy and proxy.strip():
@@ -980,26 +1060,53 @@ def create_vm():
         if not os.path.exists(iso_path):
             return jsonify({'success': False, 'error': f'ISO file not found: {iso_path}'}), 400
 
-        user_home = os.path.expanduser("~")
-        xauth_file = f"{user_home}/.Xauthority"
         # Use the create-vm-win.sh script instead of inline QEMU commands
         cmd  = "xhost +local:root > /dev/null 2>&1 || true && "
-        cmd += f"sudo -E DISPLAY=:0 XAUTHORITY={shlex.quote(xauth_file)} {CREATE_VM_WIN}"
+        cmd += f"sudo -E DISPLAY=:0 {xauthority_env_arg()}{CREATE_VM_WIN}"
         cmd += f" -i {shlex.quote(iso_path)}"
         cmd += f" -n {shlex.quote(vm_name)}"
         cmd += f" -s {shlex.quote(disk_size)}"
         cmd += f" -m {shlex.quote(str(memory))}"
         cmd += f" -c {shlex.quote(str(cpus))}"
-        # Note: create-vm-win.sh doesn't support --qcow2 flag, it always creates raw images
-        # If you need qcow2 support for Windows, the script would need to be modified
+        # create-vm-win.sh always builds qcow2. A --virsh domain boots from
+        # virtio-blk, so the image must be installed with the viostor driver.
+        if launch_method == 'libvirt':
+            if virtio_iso:
+                if not os.path.isfile(virtio_iso):
+                    return jsonify({'success': False,
+                                    'error': f'virtio-win ISO not found: {virtio_iso}'}), 400
+                cmd += f" --virtio-iso {shlex.quote(virtio_iso)}"
+            elif not find_virtio_iso():
+                return jsonify({'success': False,
+                                'error': 'Libvirt Windows VMs need the virtio-win driver ISO. '
+                                         'Select it, or place it at one of: '
+                                         + ', '.join(VIRTIO_ISO_SEARCH_PATHS)}), 400
+            else:
+                cmd += " --virtio"
     else:
         return jsonify({'success': False, 'error': 'Invalid OS type'}), 400
 
+    def after_create():
+        set_vm_launch_method(vm_name, launch_method)
+        if not auto_launch:
+            return None
+        op_id, _vf, error = launch_vm_by_method(vm_name, 'disk-image', launch_method, virt_manager)
+        if error:
+            raise RuntimeError(f'Auto-launch failed: {error[0]}')
+        return op_id
+
+    # Record the method up front so the VM shows correctly even if creation is interrupted.
+    try:
+        _save_launch_method(vm_name, launch_method)
+    except OSError as e:
+        print(f"Could not save launch method for {vm_name}: {e}")
     operation_id = run_command_async(
         get_next_operation_id(),
         cmd,
-        f"Creating {os_type} VM: {vm_name}"
+        f"Creating {os_type} VM: {vm_name} ({launch_method})",
+        on_success=after_create
     )
+    creating_vms[vm_name] = (operation_id, launch_method)
 
     return jsonify({
         'success': True,
@@ -1050,6 +1157,51 @@ def _prune_if_empty(parent, child):
         parent.remove(child)
 
 
+# Display tags launch-vm.sh reads (see config/vm-config/README.md). render_sync and
+# hw_cursor only apply below QEMU 10; keep_aspect_ratio only from QEMU 10.
+DISPLAY_TAGS = ('fullscreen', 'show_fps', 'max_outputs', 'blob',
+                'render_sync', 'hw_cursor', 'input', 'keep_aspect_ratio')
+USB_DEVICE_FIELDS = ('hostbus', 'hostport', 'hostdevice')
+CPU_LIST_RE = re.compile(r'^[0-9]+(-[0-9]+)?(,[0-9]+(-[0-9]+)?)*$')
+
+
+@functools.lru_cache(maxsize=1)
+def get_qemu_major_version():
+    """Same probe as get_qemu_major_version() in launch-vm.sh; 0 when unknown."""
+    try:
+        out = subprocess.run(['qemu-system-x86_64', '--version'],
+                             capture_output=True, text=True, timeout=5).stdout
+    except Exception:
+        return 0
+    m = re.search(r'QEMU emulator version (\d+)', out)
+    return int(m.group(1)) if m else 0
+
+
+def _read_vm_affinity_and_usb(vm_el):
+    """thread_affinity and usb_devices of a <vm>, falling back to the legacy UI tags."""
+    def txt(el):
+        return el.text.strip() if el is not None and el.text else ''
+
+    usb_devices = [
+        {'type': (d.get('type') or '').strip(),
+         **{f: txt(d.find(f)) for f in USB_DEVICE_FIELDS}}
+        for d in vm_el.findall('usb_devices/usb_device')
+    ]
+    legacy_bus, legacy_port = txt(vm_el.find('usb_mouse_hostbus')), txt(vm_el.find('usb_mouse_hostport'))
+    if legacy_bus or legacy_port:
+        usb_devices.append({'type': 'mouse', 'hostbus': legacy_bus,
+                            'hostport': legacy_port, 'hostdevice': ''})
+    for d in vm_el.findall('usb_passthrough/device'):
+        usb_devices.append({'type': '', 'hostbus': (d.get('hostbus') or '').strip(),
+                            'hostport': (d.get('hostport') or '').strip(), 'hostdevice': ''})
+
+    return {
+        'vcpu_cpus': txt(vm_el.find('thread_affinity/vcpu_cpus')) or txt(vm_el.find('cpu_assignment')),
+        'main_thread': txt(vm_el.find('thread_affinity/main_thread')),
+        'usb_devices': usb_devices,
+    }
+
+
 def _apply_advanced_to_root(root, vm_id, advanced):
     """Apply an advanced overrides dict onto an already-parsed XML tree root.
 
@@ -1064,40 +1216,60 @@ def _apply_advanced_to_root(root, vm_id, advanced):
     """
     import xml.etree.ElementTree as ET
 
+    advanced = dict(advanced)
+    if 'cpu_assignment' in advanced and 'vcpu_cpus' not in advanced:
+        advanced['vcpu_cpus'] = advanced['cpu_assignment']
+    vcpu_cpus = str(advanced.get('vcpu_cpus') or '').strip()
+    if vcpu_cpus and not CPU_LIST_RE.match(vcpu_cpus):
+        raise ValueError(f"Invalid vCPU pinning '{vcpu_cpus}' (use e.g. 0-3 or 0-3,8-11)")
+    main_thread = str(advanced.get('main_thread') or '').strip()
+    if main_thread and not main_thread.isdigit():
+        raise ValueError(f"Invalid main thread CPU '{main_thread}' (use a single CPU number)")
+
     vm_id = str(vm_id)
     vm_els = root.findall(f".//vm[@id='{vm_id}']")
 
     for vm_el in vm_els:
-        for tag in ('memory_size', 'cpu_cores', 'cpu_threads', 'cpu_assignment', 'disk_path'):
+        for tag in ('memory_size', 'cpu_cores', 'cpu_threads', 'disk_path'):
             if tag in advanced:
                 _set_or_clear(vm_el, tag, advanced[tag])
+        if 'vcpu_cpus' in advanced or 'main_thread' in advanced:
+            legacy = vm_el.find('cpu_assignment')
+            if legacy is not None:
+                vm_el.remove(legacy)
+            affinity = vm_el.find('thread_affinity')
+            if affinity is None:
+                affinity = ET.SubElement(vm_el, 'thread_affinity')
+            for tag in ('vcpu_cpus', 'main_thread'):
+                if tag in advanced:
+                    _set_or_clear(affinity, tag, advanced[tag])
+            _prune_if_empty(vm_el, affinity)
 
     # Only touch USB when it was actually submitted -- this block rebuilds the
-    # whole <usb_passthrough> subtree, so running it on a sparse launch payload
+    # whole <usb_devices> subtree, so running it on a sparse launch payload
     # would wipe saved USB devices from the temp config.
     if 'usb_devices' in advanced and isinstance(advanced['usb_devices'], list):
         for vm_el in vm_els:
-            for legacy_tag in ('usb_mouse_hostbus', 'usb_mouse_hostport'):
-                legacy_el = vm_el.find(legacy_tag)
-                if legacy_el is not None:
+            for legacy_tag in ('usb_mouse_hostbus', 'usb_mouse_hostport', 'usb_passthrough', 'usb_devices'):
+                for legacy_el in vm_el.findall(legacy_tag):
                     vm_el.remove(legacy_el)
-            usb_root = vm_el.find('usb_passthrough')
-            if usb_root is not None:
-                vm_el.remove(usb_root)
+            # QEMU launches need hostport, libvirt launches need hostdevice.
             valid = [d for d in advanced['usb_devices']
                      if isinstance(d, dict)
                      and str(d.get('hostbus', '')).strip()
-                     and str(d.get('hostport', '')).strip()]
+                     and (str(d.get('hostport', '')).strip() or str(d.get('hostdevice', '')).strip())]
             if valid:
-                usb_root = ET.SubElement(vm_el, 'usb_passthrough')
+                usb_root = ET.SubElement(vm_el, 'usb_devices')
                 for dev in valid:
-                    de = ET.SubElement(usb_root, 'device')
-                    de.set('hostbus', str(dev['hostbus']).strip())
-                    de.set('hostport', str(dev['hostport']).strip())
+                    de = ET.SubElement(usb_root, 'usb_device')
+                    de.set('type', str(dev.get('type') or 'other').strip())
+                    for field in USB_DEVICE_FIELDS:
+                        value = str(dev.get(field) or '').strip()
+                        if value:
+                            ET.SubElement(de, field).text = value
 
     for mode_el in root.findall(".//display_configurations/mode[@name='idv']"):
-        for tag in ('fullscreen', 'show_fps', 'max_outputs', 'blob',
-                    'render_sync', 'hw_cursor', 'input'):
+        for tag in DISPLAY_TAGS:
             if tag in advanced:
                 _set_or_clear(mode_el, tag, advanced[tag])
 
@@ -1178,110 +1350,137 @@ def save_vm_advanced_config():
 # ---------------------------------------------------------------------------
 # GPU VF assignment
 #
-# launch-vm.sh picks a VM's VF in get_gpu_vf_device() by indexing
+# launch-vm.sh binds VM id N to virtfn<N-1> of the first Intel display PF with
+# SR-IOV (get_intel_gpu_pf / get_gpu_vf_device). Nothing there tracks which VFs
+# are taken, so the free VF is chosen here and launch-vm.sh is handed a temp
+# XML with the VM renumbered to that VF's id. -name and -pidfile come from their
+# own tags, so renumbering doesn't rename the VM or move its pidfile.
 #
-#     lspci -D | grep -i 'vga' | grep -i intel
-#
-# with the VM's <vm id="..."> attribute. There is no "next free VF" search and
-# nothing tracks which VFs are already taken, so two VMs can be handed the same
-# VF and a VM whose id is 0 gets the *physical* function.
-#
-# Rather than change that script, the VF is chosen here and launch-vm.sh is
-# handed a temp XML in which the target VM has been renumbered to the index of
-# the VF we want it to bind. The id attribute is the only thing that selects
-# the VF; -name and -pidfile come from their own tags, so renumbering doesn't
-# rename the VM or move its pidfile.
-#
-# IMPORTANT: LSPCI_VF_ENUM_CMD must stay identical to the pipeline inside
-# get_gpu_vf_device() in scripts/launch-vm.sh. If the two disagree on filtering
-# or ordering, the index chosen here maps to a different device than the one
-# the script actually binds. Change them together.
+# IMPORTANT: get_intel_gpu_pf() must stay identical to get_intel_gpu_pf() in
+# scripts/launch-vm.sh, or the id chosen here binds a different device.
 # ---------------------------------------------------------------------------
 
-LSPCI_VF_ENUM_CMD = "lspci -D | grep -i 'vga' | grep -i intel | awk '{print $1}'"
+SYSFS_PCI_DEVICES = '/sys/bus/pci/devices'
 
 
-def get_gpu_pci_devices():
-    """The device list launch-vm.sh indexes into, in its exact order.
-
-    Index 0 is the physical function and the VFs follow, so index N is
-    normally the VF numbered N. Index 0 is never allocated -- handing a guest
-    the PF would take the display away from the host.
-    """
+def _read_sysfs(path):
     try:
-        result = subprocess.run(LSPCI_VF_ENUM_CMD, shell=True,
-                                capture_output=True, text=True, timeout=10)
-    except Exception as e:
-        print(f"Error enumerating GPU devices: {e}")
-        return []
-    return [line.strip() for line in result.stdout.split('\n') if line.strip()]
+        with open(path) as f:
+            return f.read().strip()
+    except OSError:
+        return ''
+
+
+def get_intel_gpu_pf():
+    """BDF of the first Intel display-class PF exposing sriov_numvfs, or ''."""
+    try:
+        devices = sorted(os.listdir(SYSFS_PCI_DEVICES))
+    except OSError:
+        return ''
+    for bdf in devices:
+        dev = os.path.join(SYSFS_PCI_DEVICES, bdf)
+        if (_read_sysfs(os.path.join(dev, 'vendor')) == '0x8086'
+                and _read_sysfs(os.path.join(dev, 'class')).startswith('0x03')
+                and os.path.isfile(os.path.join(dev, 'sriov_numvfs'))):
+            return bdf
+    return ''
 
 
 def get_sriov_vf_addresses():
-    """VF addresses from sysfs -- ground truth, used to audit the lspci list.
-
-    /sys/bus/pci/devices/<PF>/virtfn<N> symlinks to the Nth VF's device dir.
-    """
-    import glob
+    """VF BDFs of get_intel_gpu_pf(); list index i is virtfn<i>, i.e. launch-vm.sh id i+1."""
+    pf = get_intel_gpu_pf()
+    if not pf:
+        return []
     vfs = []
-    for numvfs_path in glob.glob('/sys/bus/pci/devices/*/sriov_numvfs'):
-        pf_dir = os.path.dirname(numvfs_path)
-        virtfns = glob.glob(os.path.join(pf_dir, 'virtfn*'))
-        for virtfn in sorted(virtfns, key=lambda p: int(re.sub(r'\D', '', os.path.basename(p)) or 0)):
-            try:
-                vfs.append(os.path.basename(os.path.realpath(virtfn)))
-            except OSError:
-                continue
-    return vfs
+    index = 0
+    while True:
+        link = os.path.join(SYSFS_PCI_DEVICES, pf, f'virtfn{index}')
+        if not os.path.islink(link):
+            return vfs
+        vfs.append(os.path.basename(os.path.realpath(link)))
+        index += 1
 
 
 def get_busy_vf_addresses():
     """VF addresses currently bound to a running QEMU process.
 
-    Read off the live command line (`-device vfio-pci,host=<BDF>`, the form
-    launch-vm.sh builds) rather than a bookkeeping file, so it reflects what
-    is really claimed even after a crash or an out-of-band launch.
+    Read off the live command line rather than a bookkeeping file, so it
+    reflects what is really claimed even after a crash or an out-of-band
+    launch. launch-vm.sh builds `-device vfio-pci,host=<BDF>`; libvirt emits
+    JSON (`{"driver":"vfio-pci","host":"<BDF>",...}`), so match both, and
+    also ask libvirt directly for the hostdevs of its running domains.
     """
+    busy = set()
     try:
         result = subprocess.run("ps aux | grep qemu-system-x86_64 | grep -v grep",
                                 shell=True, capture_output=True, text=True, timeout=5)
+        busy.update(re.findall(r'vfio-pci,host=([0-9a-fA-F:.]+)', result.stdout))
+        for blob in re.findall(r'\{[^{}]*"driver":"vfio-pci"[^{}]*\}', result.stdout):
+            m = re.search(r'"host":"([0-9a-fA-F:.]+)"', blob)
+            if m:
+                busy.add(m.group(1))
     except Exception as e:
         print(f"Error scanning for in-use VFs: {e}")
-        return set()
-    return set(re.findall(r'vfio-pci,host=([0-9a-fA-F:.]+)', result.stdout))
+    busy.update(get_libvirt_hostdev_addresses())
+    return busy
+
+
+def run_virsh(args, timeout=5):
+    """stdout of a read-only `virsh <args>` on qemu:///system, retried via `sudo -n`; None on failure.
+
+    A UI user outside the libvirt group can't reach the system URI, so domains
+    launched through sudo would otherwise be invisible.
+    """
+    for prefix in (f"virsh --readonly --connect {LIBVIRT_URI}", f"sudo -n {VIRSH}"):
+        try:
+            result = subprocess.run(f"{prefix} {args} 2>/dev/null", shell=True,
+                                    stdin=subprocess.DEVNULL, capture_output=True,
+                                    text=True, timeout=timeout)
+        except Exception:
+            continue
+        if result.returncode == 0:
+            return result.stdout
+    return None
+
+
+def get_libvirt_hostdev_addresses():
+    """PCI hostdev BDFs of running libvirt domains (empty if virsh is unavailable)."""
+    addresses = set()
+    try:
+        listing = run_virsh("list --name") or ''
+        for name in (n.strip() for n in listing.split('\n')):
+            if not name:
+                continue
+            xml = run_virsh(f"dumpxml {shlex.quote(name)}") or ''
+            for hostdev in re.findall(r'<hostdev[^>]*type=[\'"]pci[\'"].*?</hostdev>', xml, re.S):
+                m = re.search(r'<source>\s*<address\s+domain=[\'"]0x([0-9a-fA-F]+)[\'"]\s+'
+                              r'bus=[\'"]0x([0-9a-fA-F]+)[\'"]\s+slot=[\'"]0x([0-9a-fA-F]+)[\'"]\s+'
+                              r'function=[\'"]0x([0-9a-fA-F]+)[\'"]', hostdev)
+                if m:
+                    d, b, s, f = (int(x, 16) for x in m.groups())
+                    addresses.add(f"{d:04x}:{b:02x}:{s:02x}.{f:x}")
+    except Exception as e:
+        print(f"Error reading libvirt hostdevs: {e}")
+    return addresses
 
 
 def allocate_vf_index():
-    """Pick the lowest free index into get_gpu_pci_devices().
+    """Pick the lowest free VF as a launch-vm.sh VM id (1-based virtfn number).
 
-    Returns (index, pci_address, None), or (None, None, error_message).
+    Returns (vm_id, pci_address, None), or (None, None, error_message).
     """
-    devices = get_gpu_pci_devices()
-    if not devices:
-        return None, None, ('No Intel GPU is visible to '
-                            '`lspci -D | grep -i vga | grep -i intel`. '
-                            'Provision SR-IOV first.')
-
-    # launch-vm.sh can only bind a device that shows up in that VGA-filtered
-    # list. On some parts the VFs enumerate as class 0380 "Display controller"
-    # rather than 0300 "VGA compatible controller", in which case the filter
-    # matches the PF alone and no renumbering here can reach them. Say so
-    # plainly instead of falling back to index 0 and passing through the PF.
-    missing = [vf for vf in get_sriov_vf_addresses() if vf not in devices]
-    if missing:
-        return None, None, (
-            f"{len(missing)} SR-IOV VF(s) exist in sysfs but are invisible to the VGA "
-            f"filter launch-vm.sh uses to pick a VF (first missing: {missing[0]}). "
-            f"get_gpu_vf_device() in scripts/launch-vm.sh must match 'vga|display' "
-            f"instead of 'vga' before these VFs can be assigned."
-        )
+    if not get_intel_gpu_pf():
+        return None, None, 'No SR-IOV capable Intel GPU found. Provision SR-IOV first.'
+    vfs = get_sriov_vf_addresses()
+    if not vfs:
+        return None, None, 'The Intel GPU has no VFs enabled. Provision SR-IOV first.'
 
     busy = get_busy_vf_addresses()
-    for index in range(1, len(devices)):        # index 0 is the PF
-        if devices[index] not in busy:
-            return index, devices[index], None
+    for index, address in enumerate(vfs):
+        if address not in busy:
+            return index + 1, address, None
 
-    return None, None, (f'All {max(0, len(devices) - 1)} GPU VF(s) are in use. '
+    return None, None, (f'All {len(vfs)} GPU VF(s) are in use. '
                         f'Stop a running VM or provision more VFs.')
 
 
@@ -1372,7 +1571,7 @@ def build_qemu_launch(config, vm_number, vm_name, advanced=None):
         return None, None, (error, 500)
 
     # -d is launch-vm.sh's --vm-id, and the VM now carries vf_index as its id.
-    cmd = f"sudo {LAUNCH_VM_QEMU} -n 1 -d {vf_index} -c {config_path}"
+    cmd = f"sudo {LAUNCH_VM_SCRIPT} -n 1 -d {vf_index} -c {config_path}"
     return cmd, vf_address, None
 
 
@@ -1388,6 +1587,11 @@ def launch_vm_qemu():
     vm_name   = str(data.get('vm_name') or '').strip()
     config    = data.get('config', CONFIG_XML)
     advanced  = {k: v for k, v in data.get('advanced', {}).items() if v not in (None, '')}
+
+    if vm_name:
+        _method, mismatch = locked_launch_method(vm_name, 'disk-image', 'qemu')
+        if mismatch:
+            return mismatch
 
     cmd, vf_address, error = build_qemu_launch(config, vm_number, vm_name, advanced)
     if error:
@@ -1502,21 +1706,9 @@ def get_vm_config_defaults():
             vm_el = root.find(f".//vm[@id='{vm_id}']")
         vm_data = {}
         if vm_el is not None:
-            for tag in ['os_type', 'memory_size', 'cpu_cores', 'cpu_threads', 'cpu_assignment', 'disk_path']:
+            for tag in ['os_type', 'memory_size', 'cpu_cores', 'cpu_threads', 'disk_path']:
                 vm_data[tag] = txt(vm_el.find(tag))
-            # USB passthrough devices. Combine the legacy single pair (if present)
-            # with any <usb_passthrough><device/></usb_passthrough> entries.
-            usb_devices = []
-            legacy_bus = txt(vm_el.find('usb_mouse_hostbus'))
-            legacy_port = txt(vm_el.find('usb_mouse_hostport'))
-            if legacy_bus or legacy_port:
-                usb_devices.append({'hostbus': legacy_bus, 'hostport': legacy_port})
-            for d_el in vm_el.findall('usb_passthrough/device'):
-                usb_devices.append({
-                    'hostbus':  (d_el.get('hostbus') or '').strip(),
-                    'hostport': (d_el.get('hostport') or '').strip(),
-                })
-            vm_data['usb_devices'] = usb_devices
+            vm_data.update(_read_vm_affinity_and_usb(vm_el))
             # Connectors
             conn_list = [''] * 4
             for c_el in vm_el.findall('.//display_connectors/connector'):
@@ -1537,10 +1729,11 @@ def get_vm_config_defaults():
         mode_el = root.find(".//display_configurations/mode[@name='idv']")
         disp_data = {}
         if mode_el is not None:
-            for tag in ['fullscreen', 'show_fps', 'max_outputs', 'blob', 'render_sync', 'hw_cursor', 'input']:
+            for tag in DISPLAY_TAGS:
                 disp_data[tag] = txt(mode_el.find(tag))
 
-        return jsonify({'vm': vm_data, 'display': disp_data})
+        return jsonify({'vm': vm_data, 'display': disp_data,
+                        'qemu_major': get_qemu_major_version()})
     except Exception as e:
         return jsonify({'error': str(e)}), 500
 
@@ -1582,15 +1775,9 @@ def get_vm_template_defaults():
 
         vm_data = {}
         if vm_el is not None:
-            for tag in ['os_type', 'memory_size', 'cpu_cores', 'cpu_threads', 'cpu_assignment']:
+            for tag in ['os_type', 'memory_size', 'cpu_cores', 'cpu_threads']:
                 vm_data[tag] = txt(vm_el.find(tag))
-            usb_devices = []
-            for d_el in vm_el.findall('usb_passthrough/device'):
-                usb_devices.append({
-                    'hostbus':  (d_el.get('hostbus') or '').strip(),
-                    'hostport': (d_el.get('hostport') or '').strip(),
-                })
-            vm_data['usb_devices'] = usb_devices
+            vm_data.update(_read_vm_affinity_and_usb(vm_el))
             conn_list = [''] * 4
             for c_el in vm_el.findall('.//display_connectors/connector'):
                 try:
@@ -1604,58 +1791,23 @@ def get_vm_template_defaults():
         mode_el = root.find(".//display_configurations/mode[@name='idv']")
         disp_data = {}
         if mode_el is not None:
-            for tag in ['fullscreen', 'show_fps', 'max_outputs', 'blob', 'render_sync', 'hw_cursor', 'input']:
+            for tag in DISPLAY_TAGS:
                 disp_data[tag] = txt(mode_el.find(tag))
 
-        return jsonify({'vm': vm_data, 'display': disp_data})
+        return jsonify({'vm': vm_data, 'display': disp_data,
+                        'qemu_major': get_qemu_major_version()})
     except Exception as e:
         return jsonify({'error': str(e)}), 500
 
 
 
-@app.route('/api/vm/launch/libvirt', methods=['POST'])
-def launch_vm_libvirt():
-    """Launch VM using libvirt"""
-    blocked = sriov_not_provisioned_response()
-    if blocked:
-        return blocked
-
-    data = request.json
-    domain = data.get('domain', 'ubuntu')
-    display = data.get('display', 'sriov')
-    vm_name = data.get('vm_name', domain)
-
-    cmd = f"{LAUNCH_VM_LIBVIRT} --virsh -d {domain} -g {display}"
-    if vm_name != domain:
-        cmd += f" {vm_name}"
-
-    operation_id = run_command_async(
-        get_next_operation_id(),
-        cmd,
-        f"Launching VM via libvirt: {domain}"
-    )
-
-    return jsonify({
-        'success': True,
-        'operation_id': operation_id
-    })
-
-
-@app.route('/api/libvirt/setup', methods=['POST'])
-def setup_libvirt():
-    """Run libvirt setup"""
-    cmd = f"sudo {SETUP_LIBVIRT}"
-
-    operation_id = run_command_async(
-        get_next_operation_id(),
-        cmd,
-        "Setting up libvirt environment"
-    )
-
-    return jsonify({
-        'success': True,
-        'operation_id': operation_id
-    })
+@app.route('/api/libvirt/check')
+def libvirt_check():
+    """Report whether the host can launch VMs as libvirt domains."""
+    try:
+        return jsonify(get_libvirt_status())
+    except Exception as e:
+        return jsonify({'ready': False, 'error': f'libvirt check failed: {e}', 'warnings': []})
 
 
 @app.route('/api/operations/<operation_id>')
@@ -1848,7 +2000,7 @@ def get_vm_details(vm_name):
         if vm_type == 'libvirt':
             # Get libvirt domain info
             result = subprocess.run(
-                f"virsh dominfo {vm_name} 2>/dev/null",
+                f"{VIRSH} dominfo {shlex.quote(vm_name)} 2>/dev/null",
                 shell=True,
                 capture_output=True,
                 text=True
@@ -1871,39 +2023,196 @@ def get_vm_details(vm_name):
         return jsonify({'error': str(e)}), 500
 
 
-@app.route('/api/vm/start', methods=['POST'])
-def start_vm():
-    """Start/launch a VM.
+def find_virtio_iso():
+    """First virtio-win ISO create-vm-win.sh would auto-detect, or ''."""
+    return next((p for p in VIRTIO_ISO_SEARCH_PATHS if os.path.isfile(p)), '')
 
-Always launches via launch-vm.sh (direct QEMU) using a temporary config
-whose disk_path points at the VM's actual image -- launch-vm.sh picks the
-right disk format (raw/qcow2) internally based on the file extension.
-libvirt is never used to start a VM, even one still defined as a libvirt
-domain (its disk is located via `virsh dumpxml` as a fallback).
-"""
+
+def get_libvirt_status():
+    """Probe the host for what launch-vm.sh --virsh needs.
+
+    `ready` gates the Libvirt option in the UI. Warnings don't block a launch
+    (it runs under sudo) but explain degraded behaviour.
+    """
+    import shutil
+
+    virsh = shutil.which('virsh') is not None
+    daemon = False
+    # Ubuntu socket-activates libvirtd/virtqemud, so an idle daemon shows inactive.
+    for unit in ('libvirtd', 'libvirtd.socket', 'virtqemud', 'virtqemud.socket'):
+        try:
+            if subprocess.run(['systemctl', 'is-active', '--quiet', unit], stdin=subprocess.DEVNULL,
+                              capture_output=True, timeout=5).returncode == 0:
+                daemon = True
+                break
+        except Exception:
+            continue
+
+    connect = False
+    if virsh:
+        # The read-only socket needs no polkit auth, so this can't block on a password prompt.
+        try:
+            connect = subprocess.run(['virsh', '--readonly', '--connect', LIBVIRT_URI, 'list', '--name'],
+                                     stdin=subprocess.DEVNULL, capture_output=True,
+                                     timeout=5).returncode == 0
+        except Exception:
+            pass
+
+    status = {
+        'virsh': virsh,
+        'daemon': daemon,
+        'connect': connect,
+        'virt_manager': shutil.which('virt-manager') is not None,
+        'virtio_iso': find_virtio_iso(),
+        'warnings': [],
+        'error': '',
+    }
+    if not virsh or not daemon:
+        status['error'] = ('libvirt is not available on this host. Install and start it with: '
+                           'sudo apt-get install libvirt-clients libvirt-daemon-system ovmf && '
+                           'sudo systemctl enable --now libvirtd')
+    elif not connect:
+        status['warnings'].append(f'This UI user cannot reach {LIBVIRT_URI}, so libvirt VMs will '
+                                  'not show in the VM list. Run: sudo usermod -aG libvirt $USER '
+                                  '(then re-login and restart the UI).')
+    status['ready'] = not status['error']
+    return status
+
+
+def _write_master_config(tree):
+    """Write the master config, via sudo when a create script left it root-owned."""
+    import tempfile
+    try:
+        tree.write(MASTER_CONFIG_XML, encoding='utf-8', xml_declaration=True)
+        return
+    except PermissionError:
+        pass
+    tf = tempfile.NamedTemporaryFile(suffix='.xml', delete=False, mode='wb')
+    try:
+        tree.write(tf, encoding='utf-8', xml_declaration=True)
+        tf.close()
+        subprocess.run(['sudo', '-n', 'cp', tf.name, MASTER_CONFIG_XML], check=True,
+                       capture_output=True, timeout=10)
+    finally:
+        os.unlink(tf.name)
+
+
+def set_vm_launch_method(vm_name, method):
+    """Persist vm_name's launch method in the UI-owned store, and best-effort in the master XML.
+
+    The master config is usually root-owned (the create scripts run under sudo),
+    so the XML write may fail; the UI store is the source of truth.
+    """
+    _save_launch_method(vm_name, method)
+    try:
+        _set_master_config_launch_method(vm_name, method)
+    except Exception as e:
+        print(f"Could not write <launch_method> for {vm_name} to {MASTER_CONFIG_XML}: {e}")
+    return True
+
+
+# vm_name -> 'qemu' | 'libvirt', written by the UI user (no sudo needed).
+LAUNCH_METHODS_FILE = os.path.join(SCRIPT_DIR, '.vm-launch-methods.json')
+_launch_methods_lock = threading.Lock()
+
+
+def _load_launch_methods():
+    try:
+        with open(LAUNCH_METHODS_FILE) as f:
+            data = json.load(f)
+        return {k: v for k, v in data.items() if v in LAUNCH_METHODS}
+    except (OSError, ValueError, AttributeError):
+        return {}
+
+
+def _save_launch_method(vm_name, method):
+    with _launch_methods_lock:
+        data = _load_launch_methods()
+        if method is None:
+            data.pop(vm_name, None)
+        else:
+            data[vm_name] = method
+        tmp = LAUNCH_METHODS_FILE + '.tmp'
+        with open(tmp, 'w') as f:
+            json.dump(data, f, indent=2, sort_keys=True)
+        os.replace(tmp, LAUNCH_METHODS_FILE)
+
+
+def saved_launch_methods():
+    """name -> method from the master XML, overridden by the UI store."""
+    methods = {v['name']: v.get('launch_method') for v in get_master_config_vms()
+               if v.get('launch_method') in LAUNCH_METHODS}
+    methods.update(_load_launch_methods())
+    return methods
+
+
+# vm_name -> (create operation id, launch method) for VMs whose installer is running.
+creating_vms = {}
+
+
+def _set_master_config_launch_method(vm_name, method):
+    """Write <launch_method> on vm_name's master-config entry. False if not tracked."""
+    import xml.etree.ElementTree as ET
+    if not os.path.exists(MASTER_CONFIG_XML):
+        return False
+    ET.register_namespace('', '')
+    tree = ET.parse(MASTER_CONFIG_XML,
+                    parser=ET.XMLParser(target=ET.TreeBuilder(insert_comments=True)))
+    for vm_el in tree.getroot().findall('.//virtual_machines/vm'):
+        if (vm_el.findtext('name') or '').strip() != vm_name:
+            continue
+        el = vm_el.find('launch_method')
+        if el is None:
+            last = vm_el[-1] if len(vm_el) else None
+            el = ET.SubElement(vm_el, 'launch_method')
+            if last is not None:
+                el.tail = last.tail
+                last.tail = vm_el.text
+        el.text = method
+        _write_master_config(tree)
+        return True
+    return False
+
+
+def resolve_launch_method(vm_name, vm_type, saved=None):
+    """The VM's fixed launch method: saved <launch_method> (set at creation), else VM type."""
+    if saved is None:
+        saved = saved_launch_methods().get(vm_name)
+    if saved in LAUNCH_METHODS:
+        return saved
+    return 'libvirt' if vm_type == 'libvirt' else 'qemu'
+
+
+def locked_launch_method(vm_name, vm_type, requested=None):
+    """Return (method, None), or (None, error_response) if `requested` differs from the VM's method.
+
+    A libvirt-created image (virtio-blk, per-domain NVRAM) and a QEMU-created one
+    are not interchangeable, so a VM only launches the way it was created.
+    """
+    method = resolve_launch_method(vm_name, vm_type)
+    if requested and requested != method:
+        label = 'Libvirt' if method == 'libvirt' else 'QEMU'
+        return None, (jsonify({'success': False,
+                               'error': f'"{vm_name}" was created for {label} and can only be '
+                                        f'launched via {label}.'}), 409)
+    return method, None
+
+
+def prepare_launch_config(vm_name, vm_type):
+    """Reserve a VF and write a single-VM temp config pointing at vm_name's real disk.
+
+    Returns ({'vf_index', 'vf_address', 'config_path', 'disk'}, None)
+    or (None, (error_message, http_status)).
+    """
     import xml.etree.ElementTree as ET
     import tempfile
 
-    data = request.json
-    vm_name = data.get('vm_name')
-    vm_type = data.get('vm_type', 'libvirt')
-
-    if not vm_name:
-        return jsonify({'success': False, 'error': 'VM name required'}), 400
-
-    blocked = sriov_not_provisioned_response()
-    if blocked:
-        return blocked
-
-    # Disk-image / QEMU VM -> launch via launch-vm.sh against its real image.
     disk = find_vm_disk(vm_name)
     if not disk and vm_type == 'libvirt':
-        # Still-defined libvirt domain: its disk may not follow the standard
-        # naming convention find_vm_disk() looks for, so read it straight
-        # from the domain's own XML instead of falling back to virsh start.
+        # A defined domain's disk may not follow find_vm_disk()'s naming, so read it from the domain XML.
         try:
             result = subprocess.run(
-                f"virsh --connect qemu:///system dumpxml {shlex.quote(vm_name)}",
+                f"{VIRSH} dumpxml {shlex.quote(vm_name)}",
                 shell=True, capture_output=True, text=True, timeout=5)
             if result.returncode == 0:
                 m = re.search(r"<source file=['\"]([^'\"]+)['\"]", result.stdout)
@@ -1913,52 +2222,41 @@ domain (its disk is located via `virsh dumpxml` as a fallback).
             pass
 
     if not disk:
-        return jsonify({'success': False,
-                        'error': f'No disk image found for "{vm_name}"'}), 400
+        return None, (f'No disk image found for "{vm_name}"', 400)
 
-    # Look up this VM's real id in the master config (IDs are dynamically
-    # gap-filled, not derivable from the name), registering it if needed.
+    # IDs are gap-filled by vm-config-manager.sh, so look the real one up.
     vm_id, id_err = resolve_or_register_vm_id(vm_name, disk)
     if id_err:
-        return jsonify({'success': False, 'error': id_err}), 500
+        return None, (id_err, 500)
 
     if not os.path.exists(CONFIG_XML):
-        return jsonify({'success': False,
-                        'error': f'Config file not found: {CONFIG_XML}'}), 400
+        return None, (f'Config file not found: {CONFIG_XML}', 400)
 
-    # Reserve a free VF before touching the config -- see the GPU VF assignment
-    # notes above allocate_vf_index(). The VM is renumbered to the VF's index
-    # below, which is how launch-vm.sh is steered onto that VF.
+    # Renumbering the VM to this index is how launch-vm.sh is steered onto the VF.
     vf_index, vf_address, vf_err = allocate_vf_index()
     if vf_err:
-        return jsonify({'success': False, 'error': vf_err}), 409
+        return None, (vf_err, 409)
 
-    # Build a temp config overriding the chosen VM's disk_path with the real image.
     try:
         tree = ET.parse(CONFIG_XML)
         root = tree.getroot()
         vm_el = root.find(f".//vm[@id='{vm_id}']")
         if vm_el is None:
-            return jsonify({'success': False,
-                            'error': f'VM id {vm_id} not found in config'}), 400
+            return None, (f'VM id {vm_id} not found in config', 400)
         disk_el = vm_el.find('disk_path')
         if disk_el is None:
             disk_el = ET.SubElement(vm_el, 'disk_path')
         disk_el.text = disk
 
-        # Override the config name so the launched QEMU process maps back to this
-        # exact VM (otherwise a duplicate entry appears under the config's name).
+        # The QEMU process / libvirt domain is named from this tag, so it must match the UI's name.
         name_el = vm_el.find('name')
         if name_el is None:
             name_el = ET.SubElement(vm_el, 'name')
         name_el.text = vm_name
 
-        # Drop the other VMs so the renumbered id can't collide with a real
-        # one, then renumber onto the allocated VF.
         vms_parent = root.find('.//virtual_machines')
         if vms_parent is None:
-            return jsonify({'success': False,
-                            'error': 'No <virtual_machines> section in config'}), 400
+            return None, ('No <virtual_machines> section in config', 400)
         for other in list(vms_parent.findall('vm')):
             if other is not vm_el:
                 vms_parent.remove(other)
@@ -1969,37 +2267,99 @@ domain (its disk is located via `virsh dumpxml` as a fallback).
                                          delete=False, mode='wb')
         tree.write(tf, encoding='utf-8', xml_declaration=True)
         tf.close()
-        config_path = tf.name
     except Exception as e:
-        return jsonify({'success': False,
-                        'error': f'Failed to build launch config: {e}'}), 500
+        return None, (f'Failed to build launch config: {e}', 500)
 
-# Always launch via direct QEMU (launch-vm.sh); it handles both raw and
-    # qcow2 disks internally based on the file extension, so libvirt is never
-    # needed here.
-    launch_script = LAUNCH_VM_QEMU
-    launch_label = 'QEMU'
+    return {'vf_index': vf_index, 'vf_address': vf_address,
+            'config_path': tf.name, 'disk': disk}, None
 
-# Forward DISPLAY/XAUTHORITY through sudo (like /api/vm/create), otherwise
-    # the launched QEMU process has no display and its GTK window never
-    # appears -- it just runs invisibly in the background.
-    user_home = os.path.expanduser("~")
-    xauth_file = f"{user_home}/.Xauthority"
+
+def launch_vm_by_method(vm_name, vm_type, method, virt_manager=False):
+    """Launch vm_name through launch-vm.sh, directly (qemu) or as a libvirt domain.
+
+    Returns (operation_id, vf_address, None) or (None, None, (error_message, http_status)).
+    """
+    if method not in LAUNCH_METHODS:
+        return None, None, (f'Unknown launch method: {method}', 400)
+
+    launch, error = prepare_launch_config(vm_name, vm_type)
+    if error:
+        return None, None, error
+
+    # --virsh edits /etc/libvirt/qemu.conf and may apt-install deps, so it must run as root too.
     cmd = "xhost +local:root > /dev/null 2>&1 || true && "
-    cmd += (f"sudo -E DISPLAY=:0 XAUTHORITY={shlex.quote(xauth_file)} "
-            f"{launch_script} -d {shlex.quote(str(vf_index))} "
-            f"-c {shlex.quote(config_path)}")
+    cmd += (f"sudo -E DISPLAY=:0 {xauthority_env_arg()}"
+            f"{LAUNCH_VM_SCRIPT} -d {shlex.quote(str(launch['vf_index']))} "
+            f"-c {shlex.quote(launch['config_path'])}")
+    if method == 'libvirt':
+        cmd += " --virsh"
+        if virt_manager:
+            cmd += " --virt-manager"
+
+    label = 'libvirt' if method == 'libvirt' else 'QEMU'
     operation_id = run_command_async(
         get_next_operation_id(), cmd,
-        f"Launching VM: {vm_name} via {launch_label} "
-        f"(VF {vf_address}, {os.path.basename(disk)})")
-    return jsonify({'success': True, 'operation_id': operation_id, 'vf_device': vf_address})
+        f"Launching VM: {vm_name} via {label} "
+        f"(VF {launch['vf_address']}, {os.path.basename(launch['disk'])})",
+        on_success=(lambda: verify_libvirt_domain_running(vm_name)) if method == 'libvirt' else None)
+    return operation_id, launch['vf_address'], None
+
+
+def verify_libvirt_domain_running(vm_name, timeout=15):
+    """Fail the launch operation unless the domain actually came up.
+
+    launch-vm.sh --virsh exits 0 even when `virsh define`/`virsh start` fails.
+    """
+    quoted = shlex.quote(vm_name)
+    state = ''
+    deadline = time.monotonic() + timeout
+    while time.monotonic() < deadline:
+        state = (run_virsh(f"domstate {quoted}") or '').strip()
+        if state == 'running':
+            return None
+        time.sleep(1)
+    raise RuntimeError(f'libvirt domain "{vm_name}" is not running '
+                       f'(state: {state or "not defined"}); see the log above')
+
+
+@app.route('/api/vm/start', methods=['POST'])
+def start_vm():
+    """Start a VM the way it was created: direct QEMU or libvirt domain.
+
+    The method is the VM's saved <launch_method>, else libvirt for libvirt-type
+    VMs and QEMU otherwise; a request for the other method is rejected.
+    """
+    data = request.json or {}
+    vm_name = data.get('vm_name')
+    vm_type = data.get('vm_type', 'libvirt')
+
+    if not vm_name:
+        return jsonify({'success': False, 'error': 'VM name required'}), 400
+
+    blocked = sriov_not_provisioned_response()
+    if blocked:
+        return blocked
+
+    method, mismatch = locked_launch_method(vm_name, vm_type, data.get('launch_method'))
+    if mismatch:
+        return mismatch
+    if method == 'libvirt':
+        libvirt = get_libvirt_status()
+        if not libvirt['ready']:
+            return jsonify({'success': False, 'error': libvirt['error']}), 400
+    operation_id, vf_address, error = launch_vm_by_method(
+        vm_name, vm_type, method, bool(data.get('virt_manager')))
+    if error:
+        message, status = error
+        return jsonify({'success': False, 'error': message}), status
+    return jsonify({'success': True, 'operation_id': operation_id,
+                    'vf_device': vf_address, 'launch_method': method})
 
 
 @app.route('/api/vm/start-configured', methods=['POST'])
 def start_vm_configured():
-    """Start a VM using its saved configuration (qemu or libvirt)"""
-    data = request.json
+    """Start a VM with the launch_method from its saved UI configuration."""
+    data = request.json or {}
     vm_name = data.get('vm_name')
     config = data.get('config')
 
@@ -2013,59 +2373,17 @@ def start_vm_configured():
     if blocked:
         return blocked
 
-    launch_method = config.get('launch_method', 'qemu')
-
-    # Extract unified configuration parameters
-    os_type = config.get('os_type', 'ubuntu')
-    memory_size = config.get('memory_size', 8192)
-    cpu_cores = config.get('cpu_cores', 4)
-    cpu_threads = config.get('cpu_threads', 2)
-    disk_path = config.get('disk_path', '')
-    mac_address = config.get('mac_address', '')
-    ssh_port = config.get('ssh_port', 3333)
-    monitor_port = config.get('monitor_port', 1111)
-
-    if launch_method == 'libvirt':
-        # Launch via libvirt
-        # The libvirt script will use the XML config or generate one
-        domain = os_type  # ubuntu or windows
-        display = 'sriov'  # Default to SR-IOV
-
-        cmd = f"{LAUNCH_VM_LIBVIRT} --virsh -d {domain} -g {display}"
-        if vm_name != domain:
-            cmd += f" {vm_name}"
-
-        description = f"Starting VM via libvirt: {vm_name}"
-
-    elif launch_method == 'qemu':
-        # Launch via QEMU. -d is launch-vm.sh's --vm-id, and the VF is derived
-        # from that same id, so build_qemu_launch() reserves a free VF and
-        # hands over a temp config with the VM renumbered onto it.
-        vm_number = 1  # Could be enhanced to auto-assign based on existing VMs
-
-        cmd, vf_address, error = build_qemu_launch(CONFIG_XML, vm_number, vm_name)
-        if error:
-            message, status = error
-            return jsonify({'success': False, 'error': message}), status
-
-        # NOTE: -m/-s/-i are NOT accepted by launch-vm.sh -- its parser only
-        # knows -h/-c/-n/-d/--network and aborts with "Unknown option" on
-        # anything else. Memory, CPU and disk already come from the config XML
-        # this route hands over, so appending them here only broke the launch.
-        description = f"Starting VM via QEMU: {vm_name} (VF {vf_address}, {memory_size}MB RAM)"
-
-    else:
-        return jsonify({'success': False, 'error': f'Unknown launch method: {launch_method}'}), 400
-
-    operation_id = run_command_async(
-        get_next_operation_id(),
-        cmd,
-        description
-    )
+    # The browser-cached config's launch_method may be stale; the VM's own method wins.
+    method, _ = locked_launch_method(vm_name, 'disk-image')
+    operation_id, vf_address, error = launch_vm_by_method(vm_name, 'disk-image', method)
+    if error:
+        message, status = error
+        return jsonify({'success': False, 'error': message}), status
 
     return jsonify({
         'success': True,
-        'operation_id': operation_id
+        'operation_id': operation_id,
+        'vf_device': vf_address
     })
 
 
@@ -2082,7 +2400,7 @@ def stop_vm():
 
     # Build command based on VM type
     if vm_type == 'libvirt':
-        cmd = f"virsh shutdown {vm_name}"
+        cmd = libvirt_graceful_stop_cmd(vm_name)
         description = f"Stopping VM (libvirt): {vm_name}"
     elif vm_type == 'qemu' and pid:
         cmd = f"sudo kill -TERM {pid}"
@@ -2270,6 +2588,42 @@ def run_monitor_command_async(operation_id, monitor_port, hmp_command, descripti
     return operation_id
 
 
+def libvirt_graceful_stop_cmd(vm_name, wait_s=30):
+    """Shell script: guest-agent/ACPI shutdown, then force off if the guest ignores it.
+
+    A bare `virsh shutdown` only sends an ACPI power-button press, which an
+    Ubuntu desktop guest typically answers with an on-screen dialog instead of
+    powering off, while virsh still exits 0.
+    """
+    q = shlex.quote(vm_name)
+    v = f"sudo {VIRSH}"
+    return (
+        f"echo 'Requesting graceful shutdown (guest agent, then ACPI)...'; "
+        f"{v} shutdown --mode agent,acpi {q} || echo 'Shutdown request failed'; "
+        f"i=0; while [ $i -lt {wait_s} ]; do "
+        f"s=$({v} domstate {q} 2>/dev/null); "
+        f"if [ \"$s\" = 'shut off' ]; then echo 'VM is shut off'; exit 0; fi; "
+        f"i=$((i+1)); sleep 1; done; "
+        f"echo 'Guest did not shut down within {wait_s}s; forcing power off'; "
+        f"{v} destroy {q}"
+    )
+
+
+def libvirt_reboot_cmd(vm_name):
+    """Shell script: guest-agent reboot, hard reset if the agent isn't reachable.
+
+    The ACPI fallback inside `virsh reboot` is a power-button press that the
+    guest may ignore, so an unreachable agent is treated as a failed graceful reboot.
+    """
+    q = shlex.quote(vm_name)
+    v = f"sudo {VIRSH}"
+    return (
+        f"echo 'Requesting reboot via guest agent...'; "
+        f"if {v} reboot --mode agent {q}; then echo 'Reboot requested'; "
+        f"else echo 'Guest agent unavailable; performing hard reset'; {v} reset {q}; fi"
+    )
+
+
 def dispatch_vm_control(action, virsh_command, hmp_command):
     """Shared body for the pause/resume/reboot routes.
 
@@ -2286,7 +2640,8 @@ def dispatch_vm_control(action, virsh_command, hmp_command):
     if vm_type == 'libvirt':
         operation_id = run_command_async(
             get_next_operation_id(),
-            f"virsh {virsh_command} {shlex.quote(vm_name)}",
+            (libvirt_reboot_cmd(vm_name) if virsh_command == 'reboot'
+             else f"sudo {VIRSH} {virsh_command} {shlex.quote(vm_name)}"),
             f"{action} VM (libvirt): {vm_name}"
         )
     elif vm_type == 'qemu':
@@ -2325,18 +2680,46 @@ def resume_vm():
 
 @app.route('/api/vm/hibernate', methods=['POST'])
 def hibernate_vm():
-    """Hibernate is temporarily disabled.
+    """Hibernate (guest S4) a libvirt VM through qemu-guest-agent.
 
-    Guest S4 suspend-to-disk needs qemu-guest-agent running inside the guest,
-    which the QEMU launch path doesn't install or wire up. Rejected here (and
-    greyed out in the UI) rather than quietly doing something that isn't a
-    hibernate. Re-enable by restoring `virsh dompmsuspend <vm> --target disk`
-    for libvirt and adding a guest-agent channel to the QEMU launch.
+    QEMU-direct VMs are not supported: their guest-agent socket isn't driven by
+    the UI, so there is nothing that would actually hibernate the guest.
     """
-    return jsonify({
-        'success': False,
-        'error': 'Hibernate is temporarily disabled.'
-    }), 503
+    data = request.json or {}
+    if data.get('vm_type') != 'libvirt':
+        return jsonify({'success': False,
+                        'error': 'Hibernate is only available for libvirt VMs.'}), 400
+    return run_libvirt_action('hibernate', data.get('vm_name'))
+
+
+# action -> (log verb, virsh subcommand template). {name} is shell-quoted.
+LIBVIRT_ACTIONS = {
+    'hibernate': ('Hibernating', 'dompmsuspend {name} disk'),
+    'wakeup':    ('Waking up', 'dompmwakeup {name}'),
+    'reset':     ('Hard resetting', 'reset {name}'),
+}
+
+
+def run_libvirt_action(action, vm_name):
+    if not vm_name:
+        return jsonify({'success': False, 'error': 'VM name required'}), 400
+    if action not in LIBVIRT_ACTIONS:
+        return jsonify({'success': False, 'error': f'Unknown libvirt action: {action}'}), 400
+
+    verb, template = LIBVIRT_ACTIONS[action]
+    cmd = f"sudo {VIRSH} {template.format(name=shlex.quote(vm_name))}"
+    description = f"{verb} VM (libvirt): {vm_name}"
+    operation_id = run_command_async(get_next_operation_id(), cmd, description)
+    return jsonify({'success': True, 'operation_id': operation_id})
+
+
+@app.route('/api/vm/libvirt/<action>', methods=['POST'])
+def libvirt_vm_action(action):
+    """libvirt-only VM controls: hibernate/wakeup/reset."""
+    data = request.json or {}
+    if data.get('vm_type') != 'libvirt':
+        return jsonify({'success': False, 'error': 'This action is only available for libvirt VMs.'}), 400
+    return run_libvirt_action(action, data.get('vm_name'))
 
 
 @app.route('/api/vm/config/<vm_name>')
@@ -2344,7 +2727,7 @@ def get_vm_config(vm_name):
     try:
         # Get domain XML
         result = subprocess.run(
-            f"virsh dumpxml {vm_name}",
+            f"{VIRSH} dumpxml {shlex.quote(vm_name)}",
             shell=True,
             capture_output=True,
             text=True
@@ -2400,7 +2783,7 @@ def get_vm_xml(vm_name):
     """Get VM domain XML"""
     try:
         result = subprocess.run(
-            f"virsh dumpxml {vm_name}",
+            f"{VIRSH} dumpxml {shlex.quote(vm_name)}",
             shell=True,
             capture_output=True,
             text=True
@@ -2427,7 +2810,7 @@ def update_vm_config():
     try:
         # Get current XML
         result = subprocess.run(
-            f"virsh dumpxml {vm_name}",
+            f"{VIRSH} dumpxml {shlex.quote(vm_name)}",
             shell=True,
             capture_output=True,
             text=True
@@ -2471,10 +2854,9 @@ def update_vm_config():
             f.write(updated_xml)
             temp_xml_path = f.name
 
-        # Undefine and redefine the domain
+        # Redefining in place keeps NVRAM; `undefine` refuses UEFI domains without --nvram.
         commands = []
-        commands.append(f"virsh undefine {vm_name}")
-        commands.append(f"virsh define {temp_xml_path}")
+        commands.append(f"{VIRSH} define {temp_xml_path}")
         commands.append(f"rm -f {temp_xml_path}")
 
         cmd = " && ".join(commands)
@@ -2507,10 +2889,9 @@ def update_vm_xml():
             f.write(xml)
             temp_xml_path = f.name
 
-        # Undefine and redefine the domain
+        # Redefining in place keeps NVRAM; `undefine` refuses UEFI domains without --nvram.
         commands = []
-        commands.append(f"virsh undefine {vm_name}")
-        commands.append(f"virsh define {temp_xml_path}")
+        commands.append(f"{VIRSH} define {temp_xml_path}")
         commands.append(f"rm -f {temp_xml_path}")
 
         cmd = " && ".join(commands)
@@ -2809,6 +3190,10 @@ def delete_vm():
 
     if not vm_name:
         return jsonify({'success': False, 'error': 'VM name required'}), 400
+    # vm_name is interpolated into shell globs, paths and grep patterns below.
+    if not re.fullmatch(r'[A-Za-z0-9_.-]+', vm_name):
+        return jsonify({'success': False, 'error': 'Invalid VM name'}), 400
+    qname = shlex.quote(vm_name)
 
     # Build deletion script
     # This will:
@@ -2824,15 +3209,15 @@ def delete_vm():
         # Stop VM forcefully if running
         if 'running' in vm_status.lower():
             commands.append(f"echo 'Stopping VM {vm_name}...'")
-            commands.append(f"virsh destroy {vm_name} 2>/dev/null || true")
+            commands.append(f"{VIRSH} destroy {qname} 2>/dev/null || true")
             commands.append(f"sleep 1")  # Give it a moment to shut down
 
         # Undefine domain with all associated storage (NVRAM, snapshots, etc.)
         commands.append(f"echo 'Undefining libvirt domain {vm_name}...'")
-        commands.append(f"virsh undefine {vm_name} --nvram --snapshots-metadata 2>/dev/null || virsh undefine {vm_name} 2>/dev/null || true")
+        commands.append(f"{VIRSH} undefine {qname} --nvram --snapshots-metadata 2>/dev/null || {VIRSH} undefine {qname} 2>/dev/null || true")
 
         # Verify undefine succeeded
-        commands.append(f"if virsh dominfo {vm_name} &>/dev/null; then echo 'WARNING: Failed to undefine domain'; else echo 'Domain undefined successfully'; fi")
+        commands.append(f"if {VIRSH} dominfo {qname} &>/dev/null; then echo 'WARNING: Failed to undefine domain'; else echo 'Domain undefined successfully'; fi")
 
     # For QEMU VMs and disk-image types - stop if running
     elif vm_type in ['qemu', 'disk-image']:
@@ -2862,11 +3247,18 @@ def delete_vm():
 
     # Remove the entry from the master config so it stays in sync with reality
     commands.append(f"bash {shlex.quote(VM_CONFIG_MANAGER)} remove-vm {shlex.quote(vm_name)} 2>&1 || echo 'Note: no master config entry to remove'")
+    try:
+        _save_launch_method(vm_name, None)
+    except OSError as e:
+        print(f"Could not clear launch method for {vm_name}: {e}")
+
+    domain_xml = os.path.join(LIBVIRT_INT_PATH, 'config', 'vm-config', f'libvirt-domain-{vm_name}.xml')
+    commands.append(f"sudo rm -f {shlex.quote(domain_xml)}")
 
     # Final verification
     commands.append(f"echo '=== Deletion Summary ==='")
     commands.append(f"echo 'VM Name: {vm_name}'")
-    commands.append(f"virsh list --all 2>/dev/null | grep -q '{vm_name}' && echo 'Status: STILL IN LIBVIRT' || echo 'Status: Removed from libvirt'")
+    commands.append(f"{VIRSH} list --all --name 2>/dev/null | grep -qx {qname} && echo 'Status: STILL IN LIBVIRT' || echo 'Status: Removed from libvirt'")
     commands.append(f"find /data/vm-images /home/user -maxdepth 2 -name '{vm_name}*' -type f 2>/dev/null | head -1 | grep -q . && echo 'Disk: STILL EXISTS' || echo 'Disk: Deleted'")
     commands.append(f"echo 'VM {vm_name} deletion completed'")
 
@@ -2942,9 +3334,18 @@ def open_terminal():
                              'xterm, and others).'}), 404
 
 
+_displays_cache = {'ts': 0.0, 'monitors': []}
+DISPLAYS_CACHE_TTL = 30
+
+
 @app.route('/api/displays')
 def get_displays():
-    """Return connected displays from xrandr --listmonitors"""
+    """Return connected displays from xrandr --listmonitors (cached; ?refresh=1 forces a re-scan)"""
+    now = time.monotonic()
+    if (request.args.get('refresh') != '1' and _displays_cache['monitors']
+            and now - _displays_cache['ts'] < DISPLAYS_CACHE_TTL):
+        return jsonify({'monitors': _displays_cache['monitors'], 'cached': True})
+
     monitors = []
     try:
         env = os.environ.copy()
@@ -2952,7 +3353,7 @@ def get_displays():
             env['DISPLAY'] = ':0'
         xr = subprocess.run(
             'xrandr --listmonitors 2>/dev/null',
-            shell=True, capture_output=True, text=True, timeout=5, env=env
+            shell=True, capture_output=True, text=True, timeout=2, env=env
         )
         for line in xr.stdout.splitlines():
             line = line.strip()
@@ -2975,6 +3376,7 @@ def get_displays():
             monitors.append({'name': display_name, 'resolution': res, 'primary': '*' in line})
     except Exception:
         pass
+    _displays_cache.update(ts=time.monotonic(), monitors=monitors)
     return jsonify({'monitors': monitors})
 
 
@@ -3123,5 +3525,9 @@ if __name__ == '__main__':
     # call unconditionally even if the debug reloader re-execs this block.
     ensure_master_config_ready()
 
-    # Run the Flask app
-    app.run(host='0.0.0.0', port=5000, debug=True, threaded=True)
+    # Warm caches so the first Configure -> Advanced open doesn't pay for subprocess probes.
+    threading.Thread(target=get_qemu_major_version, daemon=True).start()
+
+    # Loopback and no Werkzeug debugger by default: the API runs sudo commands.
+    app.run(host=os.environ.get('SRIOV_UI_HOST', '127.0.0.1'), port=5000,
+            debug=os.environ.get('SRIOV_UI_DEBUG') == '1', threaded=True)

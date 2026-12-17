@@ -44,6 +44,7 @@ GPU_BASE_PATH="${GPU_BASE_PATH_DEFAULT}"
 GT_NAME="gt0"  # Common: gt0, gt, tile0/gt0
 PF_SUBPATH="pf"  # Common: pf, iov/pf
 VF_SUBPATH="vf"  # Common: vf, iov/vf
+MUTTER_RULE_FILE="/etc/udev/rules.d/62-mutter-ignore-sriov-vf.rules"
 
 # Device variables
 PCI_DEVICE=""
@@ -150,6 +151,8 @@ Options:
     -c, --config FILE           XML configuration file (default: ${CONFIG_FILE_DEFAULT})
     --pci-device DEVICE         PCI device address (e.g., 0000:00:02.0, auto-detected if not specified)
     --disable                   Disable SR-IOV and remove all VFs
+    --no-mutter-ignore          Do not install the udev rule that hides VFs from
+                                GNOME/mutter (${MUTTER_RULE_FILE})
     -h, --help                  Show this help message
 
 Examples:
@@ -537,6 +540,31 @@ bind_vf_to_driver() {
     return 1
 }
 
+# GNOME's compositor (mutter) tries to hot-plug every new DRM device. VF nodes
+# created while it runs make gnome-shell crash, which ends the desktop session.
+# Tag the DRM nodes of every SR-IOV VF (only VFs have device/physfn) so mutter
+# ignores them; the PF and other GPUs are not affected. Needs mutter >= 42.
+install_mutter_ignore_rule() {
+    local rule='SUBSYSTEM=="drm", TEST=="device/physfn", TAG+="mutter-device-ignore"'
+
+    if [ ! -d "$(dirname "$MUTTER_RULE_FILE")" ]; then
+        print_info "No $(dirname "$MUTTER_RULE_FILE"), skipping mutter udev rule"
+        return 0
+    fi
+
+    if grep -qxF "$rule" "$MUTTER_RULE_FILE" 2>/dev/null; then
+        print_info "mutter udev rule already present (${MUTTER_RULE_FILE})"
+    else
+        printf '# Installed by %s: keep GNOME/mutter from using SR-IOV VF DRM nodes\n%s\n' \
+            "$(basename "$0")" "$rule" > "$MUTTER_RULE_FILE"
+        print_success "Installed mutter udev rule: ${MUTTER_RULE_FILE}"
+    fi
+
+    if command -v udevadm >/dev/null 2>&1; then
+        udevadm control --reload-rules
+    fi
+}
+
 # Binds all enabled VFs on the current PF to its native driver (i915 or xe).
 bind_all_vfs_to_native_driver() {
     local num_vfs=$1
@@ -839,6 +867,7 @@ VF_PROFILE=""
 SCHEDULER_PROFILE=""
 ECC_MODE="off"
 DISABLE_SRIOV=false
+INSTALL_MUTTER_RULE=true
 
 while [[ $# -gt 0 ]]; do
     case $1 in
@@ -864,6 +893,10 @@ while [[ $# -gt 0 ]]; do
             ;;
         --disable)
             DISABLE_SRIOV=true
+            shift
+            ;;
+        --no-mutter-ignore)
+            INSTALL_MUTTER_RULE=false
             shift
             ;;
         -h|--help)
@@ -946,6 +979,14 @@ if [ -f "${PCI_SYSFS}/sriov_numvfs" ]; then
             [ -d "${pf1_path}" ] && clear_pf_spare "$pf1_path"
         fi
     fi
+fi
+
+# The rule must be loaded before VFs are bound to the native driver, which is
+# when their DRM nodes appear.
+if [ "$INSTALL_MUTTER_RULE" = true ]; then
+    install_mutter_ignore_rule
+else
+    print_info "Skipping mutter udev rule (--no-mutter-ignore)"
 fi
 
 # Configure PF resources and enable VFs

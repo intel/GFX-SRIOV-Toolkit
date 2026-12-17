@@ -170,8 +170,11 @@
             <display_mode>spice</display_mode>
             <max_outputs>1</max_outputs>
             <blob>true</blob>
+            <!-- Optional virtio-vga resolution (direct QEMU launches only) -->
+            <!--<xres>1920</xres>-->
+            <!--<yres>1080</yres>-->
             <!-- render_sync: QEMU 9 and below only; ignored on QEMU 10+ -->
-            <render_sync>false</render_sync>
+	    <!--<render_sync>false</render_sync>-->
         </mode>
     </display_configurations>
 </vm_configuration>

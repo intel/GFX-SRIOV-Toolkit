@@ -1,0 +1,119 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!-- SPDX-License-Identifier: MIT -->
+<!-- Copyright (c) 2026 Intel Corporation -->
+<!-- All rights reserved. -->
+<!--
+  Workloads that scripts/run-workload.sh can trigger inside Windows guests.
+
+  <workload id="...">     unique ID, letters/digits/_ . - only (passed with -k)
+    session=              desktop: runs in the logged-on user's desktop session (GUI apps)
+                          ssh:     runs directly in the SSH session (default)
+    <description>         shown by run-workload.sh -l
+    <command>             run in the guest; {guest_dir} expands to C:\workloads, where
+                          push-to-vm.sh deploys guest/windows. '&' must be written as &amp;
+-->
+<workloads_configuration>
+    <metadata>
+        <version>1.0</version>
+        <description>Guest workloads for scripts/run-workload.sh</description>
+    </metadata>
+
+    <workloads>
+        <!-- Video playback. Put the clips in {guest_dir}\video, e.g.
+             push-to-vm.sh -c <config> -s ~/videos -t C:/workloads/video -->
+        <workload id="video-bbb-1080p60" session="desktop">
+            <description>Loop bbb_sunflower_1080p_60fps_normal.mp4 fullscreen</description>
+            <command>{guest_dir}\play-video.bat {guest_dir}\video\bbb_sunflower_1080p_60fps_normal.mp4</command>
+        </workload>
+        <workload id="video-city-1080p24" session="desktop">
+            <description>Loop city_1920_1080_24fps.mp4 fullscreen</description>
+            <command>{guest_dir}\play-video.bat {guest_dir}\video\city_1920_1080_24fps.mp4</command>
+        </workload>
+        <workload id="player-toggle-info" session="desktop">
+            <description>Send TAB to PotPlayer (toggles its playback info overlay)</description>
+            <command>{guest_dir}\tab-player.bat</command>
+        </workload>
+
+        <!-- Web -->
+        <workload id="youtube" session="desktop">
+            <description>Loop a YouTube video fullscreen</description>
+            <command>{guest_dir}\open-url.bat "https://www.youtube.com/watch?v=YE7VzlLtp-4&amp;loop=1&amp;playlist=YE7VzlLtp-4&amp;autoplay=1" "--start-fullscreen"</command>
+        </workload>
+        <workload id="webgl" session="desktop">
+            <description>WebGL Aquarium at 1080p</description>
+            <command>{guest_dir}\open-url.bat "https://webglsamples.org/aquarium/aquarium.html?canvasWidth=1920&amp;canvasHeight=1080" "--window-size=1920,1080"</command>
+        </workload>
+        <workload id="web3d" session="desktop">
+            <description>three.js car materials demo</description>
+            <command>{guest_dir}\open-url.bat "https://threejs.org/examples/#webgl_materials_car"</command>
+        </workload>
+        <workload id="3d-animation" session="desktop">
+            <description>Sketchfab 3D model viewer</description>
+            <command>{guest_dir}\open-url.bat "https://sketchfab.com/3d-models/mech-drone-8d06874aac5246c59edb4adbe3606e0e"</command>
+        </workload>
+        <workload id="webxprt" session="desktop">
+            <description>WebXPRT 4 productivity workload</description>
+            <command>{guest_dir}\open-url.bat "https://www.principledtechnologies.com/benchmarkxprt/webxprt/2021/wx4_build_3_7_3/productivity/productivity.html?run=1&amp;testIndex=0&amp;wkldnum=1"</command>
+        </workload>
+
+        <!-- Desktop tools. set-resolution and screenshot need nircmd.exe, see guest/README.md -->
+        <workload id="task-manager" session="desktop">
+            <description>Open Task Manager</description>
+            <command>taskmgr.exe</command>
+        </workload>
+        <workload id="device-manager" session="desktop">
+            <description>Open Device Manager</description>
+            <command>start devmgmt.msc</command>
+        </workload>
+        <workload id="set-resolution" session="desktop">
+            <description>Set the display resolution to 1920x1080</description>
+            <command>{guest_dir}\set-resolution.bat 1920 1080</command>
+        </workload>
+        <workload id="screenshot" session="desktop">
+            <description>Save a screenshot to C:\workloads\screenshot.png</description>
+            <command>{guest_dir}\screenshot.bat</command>
+        </workload>
+
+        <!-- Guest setup, see guest/windows/windows-bootstrap-update.bat -->
+        <workload id="os-settings-all">
+            <description>Apply the recommended OS settings (no Windows Update, no Fast Startup, no screen timeout, RDP, OpenSSH)</description>
+            <command>{guest_dir}\windows-bootstrap-update.bat all</command>
+        </workload>
+        <workload id="disable-updates">
+            <description>Pause Windows Update for 7 days</description>
+            <command>{guest_dir}\windows-bootstrap-update.bat disable-updates</command>
+        </workload>
+        <workload id="enable-rdp">
+            <description>Enable Remote Desktop</description>
+            <command>{guest_dir}\windows-bootstrap-update.bat rdp</command>
+        </workload>
+        <workload id="install-win-updates">
+            <description>Install the Windows 11 24H2 cumulative updates (reboot between the two steps, run it twice)</description>
+            <command>{guest_dir}\windows-bootstrap-update.bat install-updates</command>
+        </workload>
+
+        <!-- Stress -->
+        <workload id="storage-stress">
+            <description>Read/write stress on the secondary virtio-blk disk; results on the guest Desktop</description>
+            <command>{guest_dir}\storage-stress.bat</command>
+        </workload>
+
+        <!-- Process and power control -->
+        <workload id="kill-player">
+            <description>Close the default Windows media player</description>
+            <command>taskkill /F /IM Microsoft.Media.Player.exe</command>
+        </workload>
+        <workload id="kill-browser">
+            <description>Close Microsoft Edge</description>
+            <command>taskkill /F /IM msedge.exe</command>
+        </workload>
+        <workload id="reboot">
+            <description>Reboot the guest</description>
+            <command>shutdown /r /t 0</command>
+        </workload>
+        <workload id="shutdown">
+            <description>Shut down the guest</description>
+            <command>shutdown /s /t 0</command>
+        </workload>
+    </workloads>
+</workloads_configuration>

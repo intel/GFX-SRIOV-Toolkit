@@ -271,7 +271,7 @@ discover_libvirt_vms() {
     command -v virsh >/dev/null 2>&1 || return 0
 
     local names
-    names=$(virsh list --all --name 2>/dev/null | grep -v '^$') || return 0
+    names=$(virsh -c qemu:///system list --all --name 2>/dev/null | grep -v '^$') || return 0
     [[ -z "$names" ]] && return 0
 
     while IFS= read -r name; do
@@ -280,18 +280,35 @@ discover_libvirt_vms() {
             continue
         fi
 
-        local xml mac disk memory_kib memory_mb cores os_type
-        xml=$(virsh dumpxml "$name" 2>/dev/null) || continue
+        local xml mac disk memory_kib memory_mb cores threads os_type
+        local topo sockets dies vcpus
+        xml=$(virsh -c qemu:///system dumpxml "$name" 2>/dev/null) || continue
 
-        mac=$(printf '%s' "$xml" | grep -oP "<mac address='\K[^']+" | head -1)
+        # <mac address> is absent for SLIRP NICs; launch-vm.sh --virsh puts it in qemu:commandline.
+        mac=$(printf '%s' "$xml" | grep -oP "<mac address=['\"]\K[^'\"]+" | head -1)
+        [[ -z "$mac" ]] && mac=$(printf '%s' "$xml" | grep -oP 'mac=\K(?:[0-9A-Fa-f]{2}:){5}[0-9A-Fa-f]{2}' | head -1)
         disk=$(printf '%s' "$xml" | grep -oP "<source file='\K[^']+" | head -1)
         memory_kib=$(printf '%s' "$xml" | grep -oP "<memory[^>]*>\K[0-9]+" | head -1)
-        cores=$(printf '%s' "$xml" | grep -oP "<vcpu[^>]*>\K[0-9]+" | head -1)
+
+        # Read cores/threads from <topology> so the vCPU total is preserved on relaunch.
+        topo=$(printf '%s' "$xml" | grep -oP '<topology[^>]*>' | head -1)
+        cores=$(printf '%s' "$topo" | grep -oP "\bcores=['\"]\K[0-9]+")
+        threads=$(printf '%s' "$topo" | grep -oP "\bthreads=['\"]\K[0-9]+")
+        sockets=$(printf '%s' "$topo" | grep -oP "\bsockets=['\"]\K[0-9]+")
+        dies=$(printf '%s' "$topo" | grep -oP "\bdies=['\"]\K[0-9]+")
+        if [[ -n "$cores" ]]; then
+            # launch-vm.sh always uses sockets=1, so fold sockets/dies into cores.
+            cores=$(( cores * ${sockets:-1} * ${dies:-1} ))
+            [[ -z "$threads" ]] && threads="1"
+        else
+            vcpus=$(printf '%s' "$xml" | grep -oP "<vcpu[^>]*>\K[0-9]+" | head -1)
+            cores="${vcpus:-1}"
+            threads="1"
+        fi
 
         memory_mb=$(( ${memory_kib:-0} / 1024 ))
         [[ -z "$mac" ]] && mac=$(generate_mac_address "$(get_next_vm_id)")
         [[ -z "$disk" ]] && disk="unknown"
-        [[ -z "$cores" ]] && cores="1"
         [[ $memory_mb -eq 0 ]] && memory_mb="1024"
 
         if printf '%s' "$xml" | grep -qi 'windows\|win10\|win11'; then
@@ -300,12 +317,18 @@ discover_libvirt_vms() {
             os_type="ubuntu"
         fi
 
-        local vm_id ssh_port monitor_port
+        local vm_id ssh_port monitor_port used_ports
         vm_id=$(get_next_vm_id)
-        ssh_port=$(get_next_ssh_port)
-        monitor_port=$(get_next_monitor_port)
+        # Keep the ports the domain already uses (hostfwd / telnet monitor) so they survive a relaunch.
+        ssh_port=$(printf '%s' "$xml" | grep -oP 'hostfwd=tcp::\K[0-9]+(?=-:22)' | head -1)
+        monitor_port=$(printf '%s' "$xml" | grep -oP 'telnet:[^,"]*:\K[0-9]+(?=,server)' | head -1)
+        used_ports=$(grep -oP '<ssh_port>\K[0-9]+(?=</ssh_port>)|<monitor_port>\K[0-9]+(?=</monitor_port>)' "$CONFIG_FILE")
+        used_ports+=$'\n'"$ssh_port"$'\n'"$monitor_port"
+        [[ -z "$ssh_port" ]] && ssh_port=$(first_free_integer 1101 "$used_ports")
+        used_ports+=$'\n'"$ssh_port"
+        [[ -z "$monitor_port" ]] && monitor_port=$(first_free_integer 1111 "$used_ports")
 
-        add_vm_to_config "$vm_id" "$name" "$os_type" "$memory_mb" "$cores" "2" \
+        add_vm_to_config "$vm_id" "$name" "$os_type" "$memory_mb" "$cores" "$threads" \
                          "$mac" "$disk" "$ssh_port" "$monitor_port" \
                          "Discovered via libvirt"
     done <<< "$names"

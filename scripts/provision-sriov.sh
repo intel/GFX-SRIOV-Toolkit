@@ -48,9 +48,10 @@ PCI_SYSFS=""
 DRI_CARD=""
 GT_PATH=""
 GT1_PATH=""  # Optional secondary GT (gt1)
-GT1_RESOURCE_SUBPATH=""  # Extra subdir for GT1 resource files: "" for xe, "gt1" for i915
+GT1_RESOURCE_SUBPATH=""  # Extra subdir for GT1 resource files: "" for xe debugfs, "gt1" for sysfs
 GPU_DRIVER=""  # Detected driver: "xe" or "i915"
-RESOURCE_SUBPATH=""  # Extra subdir for resource files: "" for xe, "gt0" for i915
+XE_IFACE=""  # xe only: "sysfs" (<BDF>/iov, patched kernel) or "debugfs" (upstream kernel)
+RESOURCE_SUBPATH=""  # Extra subdir for resource files: "" for xe debugfs, "gt0" for sysfs
 
 # Configuration variables (populated from XML or command line)
 VF_PROFILE=""
@@ -261,8 +262,12 @@ find_dri_card() {
 detect_gt_path() {
     local dri_card=$1
 
-    if [ "$GPU_DRIVER" = "xe" ]; then
-        # xe: PF/VF paths are under debugfs
+    if [ "$GPU_DRIVER" = "xe" ] && [ "$XE_IFACE" = "sysfs" ]; then
+        # xe (patched kernel): PF/VF paths are under sysfs <BDF>/iov
+        echo "${PCI_SYSFS}/iov"
+        return 0
+    elif [ "$GPU_DRIVER" = "xe" ]; then
+        # xe (upstream kernel): PF/VF paths are under debugfs
         local base_path="${GPU_BASE_PATH}/${dri_card}"
         local gt_variations=("$GT_NAME" "gt0" "gt" "tile0/gt0" "tile0/gt")
 
@@ -337,6 +342,14 @@ detect_gpu_driver() {
         case "$driver_name" in
             xe)
                 GPU_DRIVER="xe"
+                # Patched kernel exposes <BDF>/iov; upstream kernel only has debugfs
+                if [ -d "/sys/bus/pci/devices/${pci_dev}/iov" ]; then
+                    XE_IFACE="sysfs"
+                    RESOURCE_SUBPATH="gt0"
+                else
+                    XE_IFACE="debugfs"
+                fi
+                print_info "Using xe ${XE_IFACE} interface"
                 ;;
             i915)
                 GPU_DRIVER="i915"
@@ -393,14 +406,14 @@ detect_intel_gpu() {
     print_info "Using ${GPU_DRIVER} GT path: ${GT_PATH}"
 
     # Check for secondary GT (gt1)
-    if [ "$GPU_DRIVER" = "xe" ]; then
+    if [ "$XE_IFACE" = "debugfs" ]; then
         local base_path="${GPU_BASE_PATH}/${DRI_CARD}"
         if [ -d "${base_path}/gt1" ]; then
             GT1_PATH="${base_path}/gt1"
             print_info "Found secondary GT: ${GT1_PATH}"
         fi
     else
-        # i915: gt1 (e.g. media GT) is a subdir under the same prelim_iov tree, not a separate base path
+        # sysfs (i915 prelim_iov, xe iov): gt1 is a subdir under the same tree, not a separate base path
         if [ -d "${GT_PATH}/$(detect_pf_path "$GT_PATH")/gt1" ]; then
             GT1_PATH="$GT_PATH"
             GT1_RESOURCE_SUBPATH="gt1"
@@ -417,15 +430,15 @@ check_gpu_device() {
         exit 1
     fi
 
-    if [ "$GPU_DRIVER" = "i915" ]; then
-        # i915: validate the prelim_iov sysfs path
+    if [ "$XE_IFACE" != "debugfs" ]; then
+        # sysfs: validate the i915 prelim_iov or xe iov path
         if [ ! -d "${GT_PATH}" ]; then
-            print_error "i915 IOV path not found: ${GT_PATH}"
-            print_info "Ensure i915 driver is loaded with SR-IOV (prelim_iov) support"
+            print_error "${GPU_DRIVER} IOV path not found: ${GT_PATH}"
+            print_info "Ensure ${GPU_DRIVER} driver is loaded with SR-IOV PF support"
             exit 1
         fi
     else
-        # xe: validate debugfs paths
+        # xe (upstream kernel): validate debugfs paths
         check_debugfs
 
         if [ ! -d "${GPU_BASE_PATH}/${DRI_CARD}" ]; then
@@ -574,7 +587,7 @@ enable_pf_auto_provisioning() {
     fi
 }
 
-# Enable specified number of VFs and wait for debugfs paths
+# Enable specified number of VFs and wait for VF paths
 enable_vfs() {
     local num_vfs=$1
 
@@ -604,7 +617,7 @@ enable_vfs() {
     print_success "Enabled ${num_vfs} VFs in sysfs"
 
     # Auto-detect VF path structure
-    print_info "Detecting SR-IOV debugfs structure..."
+    print_info "Detecting SR-IOV VF path structure..."
     local detected_vf_path
     detected_vf_path=$(detect_vf_path "$GT_PATH")
     if [ "$detected_vf_path" != "$VF_SUBPATH" ]; then
@@ -615,7 +628,7 @@ enable_vfs() {
     local retries=10
     while [ $retries -gt 0 ]; do
         if [ -d "${GT_PATH}/${VF_SUBPATH}1" ]; then
-            print_success "SR-IOV debugfs paths ready: ${GT_PATH}/${VF_SUBPATH}#"
+            print_success "SR-IOV VF paths ready: ${GT_PATH}/${VF_SUBPATH}#"
 
             # Bind VF devices to vfio-pci for VM passthrough
             print_info "Binding VF devices to vfio-pci driver..."
@@ -819,6 +832,49 @@ provision_pf_resources() {
     fi
 }
 
+# --- Engine reset workaround ---
+
+# Print the graphics IP version "major.minor" (minor 0 when not reported), or nothing if unknown.
+# i915 reports it in debugfs i915_capabilities ("graphics version: 12" or "12.70").
+get_graphics_version() {
+    local caps="${GPU_BASE_PATH}/${DRI_CARD}/i915_capabilities" ver
+    [ -r "$caps" ] || return 1
+    ver=$(sed -n 's/^graphics version: *\([0-9]*\(\.[0-9]*\)\?\).*/\1/p' "$caps" | head -n1)
+    [ -n "$ver" ] || return 1
+    case "$ver" in *.*) echo "$ver" ;; *) echo "${ver}.0" ;; esac
+}
+
+# RPL and older (graphics version below 12.70) need the PF engine_reset policy enabled
+# before VFs are created. MTL (12.70) and newer do not.
+enable_engine_reset_workaround() {
+    [ "$GPU_DRIVER" = "i915" ] || return 0
+
+    local ver major minor
+    ver=$(get_graphics_version) || {
+        print_info "Graphics version not readable, skipping engine reset workaround"
+        return 0
+    }
+    major=${ver%%.*}
+    minor=${ver#*.}
+    if (( major > 12 || (major == 12 && minor >= 70) )); then
+        print_info "Graphics version ${ver}: engine reset workaround not needed"
+        return 0
+    fi
+
+    local policy="${GT_PATH}/${PF_SUBPATH}/${GT_NAME}/policies/engine_reset"
+    if [ ! -f "$policy" ]; then
+        print_info "Graphics version ${ver}: ${policy} not found, skipping engine reset workaround"
+        return 0
+    fi
+
+    [ "$(cat "$policy" 2>/dev/null)" = "1" ] && { print_info "Engine reset already enabled"; return 0; }
+    echo 1 > "$policy" 2>/dev/null || {
+        print_error "Failed to enable engine reset (${policy})"
+        return 1
+    }
+    print_success "Graphics version ${ver}: enabled engine reset policy"
+}
+
 # --- VF Resource Provisioning ---
 
 # Provision resources for a single VF
@@ -908,14 +964,14 @@ else
     print_info "Using ${GPU_DRIVER} IOV path: ${GT_PATH}"
 
     # Check for secondary GT (gt1)
-    if [ "$GPU_DRIVER" = "xe" ]; then
+    if [ "$XE_IFACE" = "debugfs" ]; then
         base_path="${GPU_BASE_PATH}/${DRI_CARD}"
         if [ -d "${base_path}/gt1" ]; then
             GT1_PATH="${base_path}/gt1"
             print_info "Found secondary GT: ${GT1_PATH}"
         fi
     else
-        # i915: gt1 (e.g. media GT) is a subdir under the same prelim_iov tree, not a separate base path
+        # sysfs (i915 prelim_iov, xe iov): gt1 is a subdir under the same tree, not a separate base path
         if [ -d "${GT_PATH}/$(detect_pf_path "$GT_PATH")/gt1" ]; then
             GT1_PATH="$GT_PATH"
             GT1_RESOURCE_SUBPATH="gt1"
@@ -966,6 +1022,7 @@ fi
 # xe: PF spare → enable VFs → VF quotas
 # i915: enable VFs → VF quotas → PF spare (kernel reserves from available pool on PF spare write)
 if [ "$GPU_DRIVER" = "i915" ]; then
+    enable_engine_reset_workaround || exit 1
     enable_vfs "${NUM_VFS}"
 else
     provision_pf_resources
@@ -1012,4 +1069,3 @@ print_success "SR-IOV provisioning completed!"
 print_info "Profile: ${VF_PROFILE} | Scheduler: ${SCHEDULER_PROFILE} | ECC: ${ECC_MODE} | VFs: ${NUM_VFS} | Device: ${PCI_DEVICE} (card${DRI_CARD})"
 print_info "VF devices are ready for VM passthrough via vfio-pci"
 print_info "Verify with: ./read-sriov-resources.sh"
-

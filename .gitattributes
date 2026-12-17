@@ -3,6 +3,9 @@
 # Binary assets must be excluded from text/eol normalization to avoid corruption
 *.png binary
 
+# Windows batch files need CRLF line endings on the guest
+*.bat text eol=crlf
+
 # Kept out of the public release (git archive)
 /.internal export-ignore
 /.github export-ignore

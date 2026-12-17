@@ -37,7 +37,7 @@ Access at: **http://localhost:5000**
 
 - **Root / passwordless sudo** is required for most operations (SR-IOV provisioning, QEMU/virsh control, disk deletion). `check-install.sh` checks for this.
 - For VM GUI windows to appear, **DISPLAY/XAUTHORITY must be forwarded** to the backend process, and `xhost +local:root` must be run beforehand on the host X session.
-- The server binds to `0.0.0.0:5000` with Flask `debug=True` by default — only run this on a trusted/isolated network, since the Werkzeug debugger can allow remote code execution if reachable externally.
+- The server binds to `127.0.0.1:5000` with Flask debug disabled by default. Set `SRIOV_UI_HOST` (e.g. `0.0.0.0`) to expose it and `SRIOV_UI_DEBUG=1` to enable the Werkzeug debugger; only do so on a trusted/isolated network, since the API runs `sudo` commands and the debugger allows remote code execution.
 
 ## Detailed E2E GUI Guide
 
@@ -133,11 +133,13 @@ The UI automatically detects toolkit scripts from the parent directory. No manua
 
 ## Troubleshooting
 
-Incase of python environment issues, create a virtual environment and activate it:
+The start script creates `ui/.venv` and installs Flask there. On Debian/Ubuntu, if virtual environment creation fails, install the matching venv package:
 
 ```bash
-python3 -m venv venv
-source venv/bin/activate
+sudo apt install python3-venv
+# If your distribution requires the version-specific package:
+sudo apt install python3.14-venv
+./utils/start.sh
 ```
 
 Common issues:

@@ -14,6 +14,13 @@ GREEN='\033[0;32m'
 BLUE='\033[0;34m'
 NC='\033[0m'
 
+# Default virtio-win ISO locations, searched when --virtio-iso is not given.
+VIRTIO_ISO_SEARCH_PATHS=(
+    "/usr/share/virtio-win/virtio-win.iso"
+    "/var/lib/libvirt/images/virtio-win.iso"
+    "/data/vm-images/virtio-win.iso"
+)
+
 show_help() {
     echo -e "${BLUE}=== Windows VM Creator Help ===${NC}\n"
     echo "Usage: $0 [OPTIONS]"
@@ -28,10 +35,24 @@ show_help() {
     echo "  -c, --vcpus NUM            Number of vCPUs (default: 4)"
     echo "      --auto-press-boot-key  Send keypresses automatically at boot via QMP"
     echo "      --os-variant NAME      Windows variant label (default: win11)"
+    echo "      --virtio               Install onto a virtio-blk disk instead of SATA/AHCI."
+    echo "                             Required for launching the VM with 'launch-vm.sh --virsh',"
+    echo "                             which always attaches the boot disk as virtio-blk."
+    echo "                             Attaches the virtio-win driver ISO, but loading viostor"
+    echo "                             is a MANUAL step in Setup: no disk is listed until you"
+    echo "                             use 'Load driver' -> viostor\\w11\\amd64 on that CD."
+    echo "      --virtio-iso FILE      virtio-win driver ISO path (implies --virtio)."
+    echo "                             Auto-detected when omitted; see paths below."
     echo
     echo "Examples:"
     echo "  $0 -i <windows_iso_path>"
     echo "  $0 -i <windows_iso_path> -m 8192 -c 8"
+    echo "  $0 -i <windows_iso_path> --virtio                        # image bootable via --virsh"
+    echo "  $0 -i <windows_iso_path> --virtio-iso /path/virtio-win.iso"
+    echo
+    echo "virtio-win ISO auto-detect paths (--virtio only):"
+    printf '  %s\n' "${VIRTIO_ISO_SEARCH_PATHS[@]}"
+    echo "  Download: https://fedorapeople.org/groups/virt/virtio-win/direct-downloads/stable-virtio/virtio-win.iso"
     echo
 }
 
@@ -81,6 +102,38 @@ install_missing_dependencies() {
 validate_size_format() {
     local size="$1"
     [[ "$size" =~ ^[0-9]+[GM]$ ]]
+}
+
+# Echo the virtio-win ISO path to use, or fail with guidance if none is found.
+resolve_virtio_iso() {
+    local explicit_iso="$1"
+    local output_dir="$2"
+    local candidate
+
+    if [[ -n "$explicit_iso" ]]; then
+        [[ -f "$explicit_iso" ]] || {
+            print_error "virtio-win ISO not found: ${explicit_iso}"
+            return 1
+        }
+        echo "$explicit_iso"
+        return 0
+    fi
+
+    for candidate in "${output_dir}/virtio-win.iso" "${VIRTIO_ISO_SEARCH_PATHS[@]}"; do
+        if [[ -f "$candidate" ]]; then
+            echo "$candidate"
+            return 0
+        fi
+    done
+
+    print_error "--virtio requires the virtio-win driver ISO, which was not found."
+    {
+        echo "Searched:"
+        printf '  %s\n' "${output_dir}/virtio-win.iso" "${VIRTIO_ISO_SEARCH_PATHS[@]}"
+        echo "Pass it explicitly with --virtio-iso FILE, or download it to one of the above:"
+        echo "  https://fedorapeople.org/groups/virt/virtio-win/direct-downloads/stable-virtio/virtio-win.iso"
+    } >&2
+    return 1
 }
 
 cleanup_tpm_service() {
@@ -197,6 +250,8 @@ main() {
     local vcpus="4"
     local auto_press_boot_key_enabled="true"
     local os_variant="win11"
+    local use_virtio="false"
+    local virtio_iso=""
 
     while [[ $# -gt 0 ]]; do
         case "$1" in
@@ -243,6 +298,16 @@ main() {
                 os_variant="$2"
                 shift 2
                 ;;
+            --virtio)
+                use_virtio="true"
+                shift
+                ;;
+            --virtio-iso)
+                [[ -n "${2:-}" && "${2}" != -* ]] || { print_error "Missing value for $1"; exit 1; }
+                virtio_iso="$2"
+                use_virtio="true"
+                shift 2
+                ;;
             *)
                 print_error "Unknown option: $1"
                 show_help
@@ -268,7 +333,13 @@ main() {
     local ovmf_code_local ovmf_vars_local
     local tpm_runtime_dir tpm_socket_file swtpm_pid_file
     local qmp_socket
-    local ovmf_args tpm_args qemu_cmd qmp_args
+    local ovmf_args tpm_args qemu_cmd qmp_args storage_args
+
+    if [[ "$use_virtio" == "true" ]]; then
+        virtio_iso=$(resolve_virtio_iso "$virtio_iso" "$output_dir") || exit 1
+        print_info "virtio-blk install mode (bootable via launch-vm.sh --virsh)"
+        print_info "virtio-win driver ISO: ${virtio_iso}"
+    fi
 
     mkdir -p "$output_dir"
     vm_img="${output_dir}/${vm_name}.qcow2"
@@ -314,6 +385,28 @@ main() {
         )
     fi
 
+    if [[ "$use_virtio" == "true" ]]; then
+        # virtio-blk boot disk (required by launch-vm.sh --virsh); the virtio-win ISO
+        # on sata.1 lets Setup load the viostor driver.
+        storage_args=(
+            -drive "file=${vm_img},format=qcow2,if=none,id=vdisk,cache=none"
+            -drive "file=${iso_path},media=cdrom,if=none,id=cd0,readonly=on"
+            -drive "file=${virtio_iso},media=cdrom,if=none,id=cd1,readonly=on"
+            -device "virtio-blk-pci,drive=vdisk,bootindex=1"
+            -device "ich9-ahci,id=sata"
+            -device "ide-cd,drive=cd0,bus=sata.0,bootindex=2"
+            -device "ide-cd,drive=cd1,bus=sata.1,bootindex=3"
+        )
+    else
+        storage_args=(
+            -drive "file=${vm_img},format=qcow2,if=none,id=vdisk,cache=none"
+            -drive "file=${iso_path},media=cdrom,if=none,id=cd0,readonly=on"
+            -device "ich9-ahci,id=sata"
+            -device "ide-hd,drive=vdisk,bus=sata.1,bootindex=1"
+            -device "ide-cd,drive=cd0,bus=sata.0,bootindex=2"
+        )
+    fi
+
     qemu_cmd=(
         qemu-system-x86_64 -k en-us
         -enable-kvm
@@ -324,11 +417,7 @@ main() {
         -machine "q35"
         "${qmp_args[@]}"
         "${ovmf_args[@]}"
-        -drive "file=${vm_img},format=qcow2,if=none,id=vdisk,cache=none"
-        -drive "file=${iso_path},media=cdrom,if=none,id=cd0,readonly=on"
-        -device "ich9-ahci,id=sata"
-        -device "ide-hd,drive=vdisk,bus=sata.1,bootindex=1"
-        -device "ide-cd,drive=cd0,bus=sata.0,bootindex=2"
+        "${storage_args[@]}"
         -boot "order=c,once=d,menu=on"
         "${tpm_args[@]}"
         -display "gtk,gl=on"
@@ -347,6 +436,14 @@ main() {
         auto_press_boot_key "$qmp_socket" &
     fi
 
+    if [[ "$use_virtio" == "true" ]]; then
+        print_info "Windows Setup will list NO disks until viostor is loaded manually:"
+        print_info "  At 'Where do you want to install Windows?' click 'Load driver'"
+        print_info "  (newer builds: 'Install driver to show hardware') -> Browse ->"
+        print_info "  virtio-win CD -> viostor\\w11\\amd64 (w10 for Windows 10) ->"
+        print_info "  select 'Red Hat VirtIO SCSI controller' -> Next. The disk appears."
+    fi
+
     "${qemu_cmd[@]}"
 
     echo
@@ -356,7 +453,13 @@ main() {
     update_vm_config
 
     echo -e "${BLUE}[INFO ]${NC} To launch the VM, run launch-vm.sh with the config file, for example:"
-    echo -e "${BLUE}[INFO ]${NC}   scripts/launch-vm.sh -d 1 -c config/vm-config/bmg-idv-config.xml"
+    if [[ "$use_virtio" == "true" ]]; then
+        echo -e "${BLUE}[INFO ]${NC}   scripts/launch-vm.sh -d 1 -c config/vm-config/bmg-idv-config.xml --virsh"
+        echo -e "${BLUE}[INFO ]${NC} This image has a virtio-blk boot disk, so it requires --virsh."
+    else
+        echo -e "${BLUE}[INFO ]${NC}   scripts/launch-vm.sh -d 1 -c config/vm-config/bmg-idv-config.xml"
+        echo -e "${BLUE}[INFO ]${NC} This image has a SATA boot disk. For --virsh (virtio-blk), rebuild with --virtio."
+    fi
 }
 
 if [[ "${BASH_SOURCE[0]}" == "${0}" ]]; then

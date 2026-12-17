@@ -25,6 +25,18 @@ OVMF_CODE="${OVMF_CODE:-/usr/share/OVMF/OVMF_CODE_4M.fd}"
 OVMF_VARS_TEMPLATE="${OVMF_VARS_TEMPLATE:-/usr/share/OVMF/OVMF_VARS_4M.fd}"
 LIBVIRT_NVRAM_DIR="${LIBVIRT_NVRAM_DIR:-/var/lib/libvirt/qemu/nvram}"
 
+# Spice server (QEMU side) debug logging; off by default because it skews latency/fps
+# measurements. Enable with: sudo SPICE_TRACE=1 ./launch-vm.sh ...
+# Applies to direct QEMU launches only (with --virsh, QEMU is spawned by libvirtd).
+SPICE_TRACE_DIR="${SPICE_TRACE_DIR:-/tmp/gst-dots-spice}"
+if [[ "${SPICE_TRACE:-0}" == "1" ]]; then
+    mkdir -p "$SPICE_TRACE_DIR"
+    export SPICE_DEBUG_LEVEL=5
+    export G_MESSAGES_DEBUG=all
+    export GST_DEBUG="*:2,spice*:5"
+    export GST_DEBUG_DUMP_DOT_DIR="$SPICE_TRACE_DIR"
+fi
+
 # Print usage help
 show_help() {
     echo -e "${BLUE}=== Windows IDV Launcher Help ===${NC}\n"
@@ -58,6 +70,10 @@ show_help() {
     echo "  LIBVIRT_URI         libvirt connection URI (default: qemu:///system)"
     echo "  OVMF_CODE           OVMF code firmware path"
     echo "  OVMF_VARS_TEMPLATE  OVMF vars template path"
+    echo
+    echo "SPICE debug tracing (direct QEMU launches only):"
+    echo "  SPICE_TRACE=1       Enable SPICE/GStreamer debug logging (off by default)"
+    echo "  SPICE_TRACE_DIR     GStreamer pipeline dot-file directory (default: /tmp/gst-dots-spice)"
     echo
 }
 
@@ -342,6 +358,91 @@ set_hugepages() {
         echo -e "${GREEN}Hugepages configured: ${APPLIED_HUGEPAGES}${NC}"
     else
         echo -e "${YELLOW}Hugepages applied with system adjustment: requested ${new_hugepages}, actual ${APPLIED_HUGEPAGES}${NC}"
+    fi
+}
+
+# Read a hugepage counter from /proc/meminfo (e.g. HugePages_Total).
+get_meminfo_hugepages() {
+    local field="$1"
+    awk -v f="${field}:" '$1==f {print $2; exit}' /proc/meminfo 2>/dev/null
+}
+
+# Size the hugepage pool for --virsh as (pages in use + pages needed). libvirt domains
+# outlive this script, so stale pages are reclaimed on the next launch rather than on exit.
+# A memory_mb of 0 only reclaims pages (used by --define-only).
+set_hugepages_for_virsh() {
+    local memory_mb="$1"
+
+    if [[ ! "$memory_mb" =~ ^[0-9]+$ ]]; then
+        echo -e "${RED}Error: invalid memory value for hugepages: ${memory_mb}${NC}"
+        return 1
+    fi
+
+    local current total free rsvd page_kb
+    current=$(get_nr_hugepages)
+    total=$(get_meminfo_hugepages "HugePages_Total")
+    free=$(get_meminfo_hugepages "HugePages_Free")
+    rsvd=$(get_meminfo_hugepages "HugePages_Rsvd")
+    page_kb=$(get_meminfo_hugepages "Hugepagesize")
+
+    if [[ ! "$current" =~ ^[0-9]+$ || ! "$total" =~ ^[0-9]+$ \
+       || ! "$free" =~ ^[0-9]+$ || ! "$rsvd" =~ ^[0-9]+$ ]]; then
+        echo -e "${RED}Error: unable to read hugepage counters from /proc${NC}"
+        return 1
+    fi
+
+    # Page-count math assumes the host default hugepage size equals HUGEPAGE_SIZE_MB.
+    if [[ "$page_kb" =~ ^[0-9]+$ ]] && (( page_kb != HUGEPAGE_SIZE_MB * 1024 )); then
+        echo -e "${YELLOW}Warning: host default hugepage size is ${page_kb} kB but this script assumes ${HUGEPAGE_SIZE_MB} MB.${NC}"
+        echo -e "${YELLOW}         Hugepage pool sizing will be incorrect; set HUGEPAGE_SIZE_MB to match.${NC}"
+    fi
+
+    if (( memory_mb % HUGEPAGE_SIZE_MB != 0 )); then
+        echo -e "${YELLOW}Warning: VM memory ${memory_mb} MB is not divisible by ${HUGEPAGE_SIZE_MB}; integer division applies.${NC}"
+    fi
+
+    local in_use=$(( total - free + rsvd ))
+    (( in_use < 0 )) && in_use=0
+    local needed=$(( memory_mb / HUGEPAGE_SIZE_MB ))
+    local target=$(( in_use + needed ))
+
+    echo -e "${BLUE}Configuring hugepages (libvirt)${NC}"
+    echo -e "${BLUE}  VM Memory size     : ${memory_mb} MB${NC}"
+    echo -e "${BLUE}  Current pool       : ${current}${NC}"
+    echo -e "${BLUE}  Held by running VMs: ${in_use}${NC}"
+    echo -e "${BLUE}  Needed for new VMs : ${needed}${NC}"
+    echo -e "${BLUE}  Target pool        : ${target}${NC}"
+
+    if (( target < current )); then
+        echo -e "${BLUE}  Reclaiming $(( current - target )) page(s) stranded by earlier launches${NC}"
+    fi
+
+    if ! write_nr_hugepages "$target"; then
+        echo -e "${RED}Error: failed to set hugepages${NC}"
+        return 1
+    fi
+
+    # HUGEPAGES_UPDATED is intentionally left unset so destroy_hugepages never runs for libvirt domains.
+    local applied
+    applied=$(get_nr_hugepages)
+
+    if [[ "$applied" == "$target" ]]; then
+        echo -e "${GREEN}Hugepages configured: ${applied}${NC}"
+    else
+        echo -e "${YELLOW}Hugepages applied with system adjustment: requested ${target}, actual ${applied}${NC}"
+    fi
+
+    # An undersized pool stalls QEMU during prealloc instead of failing cleanly.
+    local free_after rsvd_after available
+    free_after=$(get_meminfo_hugepages "HugePages_Free")
+    rsvd_after=$(get_meminfo_hugepages "HugePages_Rsvd")
+    if [[ "$free_after" =~ ^[0-9]+$ && "$rsvd_after" =~ ^[0-9]+$ ]]; then
+        available=$(( free_after - rsvd_after ))
+        if (( available < needed )); then
+            echo -e "${YELLOW}Warning: only ${available} hugepage(s) available but ${needed} needed.${NC}"
+            echo -e "${YELLOW}         The host could not grow the pool, most likely memory fragmentation.${NC}"
+            echo -e "${YELLOW}         VMs may fail to start or stall during memory prealloc.${NC}"
+        fi
     fi
 }
 
@@ -640,8 +741,23 @@ generate_domain_xml() {
         *)     disk_format="raw"   ;;
     esac
 
-    # Per-VM NVRAM vars file; libvirt auto-copies the template on first boot
+    # The boot disk is virtio-blk; Windows images must be built with
+    # "create-vm-win.sh --virtio" or they fail with INACCESSIBLE_BOOT_DEVICE (0x7B).
+    local disk_base="${disk_path%.*}"
+
+    # Seed libvirt's NVRAM from the install-time per-VM VARS (keeps the Windows Boot
+    # Manager entry), but only as a read-only template: libvirt copies it into
+    # LIBVIRT_NVRAM_DIR, so "virsh undefine --nvram" deletes only libvirt's own copy
+    # and never the file the direct-QEMU path boots from.
+    local loader_path="${OVMF_CODE}"
     local nvram_path="${LIBVIRT_NVRAM_DIR}/${name}_VARS.fd"
+    local nvram_template="${OVMF_VARS_TEMPLATE}"
+    if [[ -f "${disk_base}_OVMF_VARS_4M.fd" ]]; then
+        nvram_template="${disk_base}_OVMF_VARS_4M.fd"
+        # Pair the VARS with the CODE build it was created against.
+        [[ -f "${disk_base}_OVMF_CODE_4M.fd" ]] && loader_path="${disk_base}_OVMF_CODE_4M.fd"
+    fi
+    local nvram_template_attr=" template=\"${nvram_template}\""
 
     [[ -z "$spice_port" ]] && spice_port=$(( 5900 + vm_id ))
 
@@ -666,10 +782,10 @@ generate_domain_xml() {
             echo -e "${RED}Error: invalid ssh_port for VM ID $vm_id${NC}" >&2
             return 1
         fi
+        # The SLIRP e1000 is passed via qemu:commandline (libvirt cannot express hostfwd), so pin it
+        # to pcie.0 slot 0x1e. libvirt takes 0x1e for dmi-to-pci-bridge if a conventional PCI device is added.
         net_qemu_args="    <qemu:arg value=\"-device\"/>
-    <qemu:arg value=\"pcie-root-port,id=net-rp${vm_id},bus=pcie.0,addr=0x3,chassis=$((100 + vm_id)),port=$((0x18 + vm_id))\"/>
-    <qemu:arg value=\"-device\"/>
-    <qemu:arg value=\"e1000,netdev=net${vm_id},mac=${mac_address},bus=net-rp${vm_id},addr=0x0\"/>
+    <qemu:arg value=\"e1000,netdev=net${vm_id},mac=${mac_address},bus=pcie.0,addr=0x1e\"/>
     <qemu:arg value=\"-netdev\"/>
     <qemu:arg value=\"user,id=net${vm_id},hostfwd=tcp::${ssh_port}-:22\"/>"
     else
@@ -703,6 +819,16 @@ generate_domain_xml() {
     if [[ "${os_type,,}" == "windows" ]]; then
         cpu_override_args="    <qemu:arg value=\"-cpu\"/>
     <qemu:arg value=\"host,migratable=off,hv-relaxed=on,hv-vapic=on,hv-spinlocks=0x1000,hv-time=on,hv-runtime=on,hv-synic=on,hv-stimer=on,hv-vpindex=on,hv-tlbflush=on,hv-ipi=on,kvm=off\"/>"
+    fi
+
+    # Ubuntu: limit phys-bits to 39 so GPU VF BARs fit the host IOMMU width, and use
+    # migratable=on to match the direct-QEMU path (-cpu host defaults to migratable=on).
+    local maxphysaddr_xml=""
+    local cpu_migratable="off"
+    if [[ "${os_type,,}" == "ubuntu" ]]; then
+        maxphysaddr_xml="
+    <maxphysaddr mode=\"passthrough\" limit=\"39\"/>"
+        cpu_migratable="on"
     fi
 
     # Display — IDV forwards the full -display gtk,... string via qemu:commandline
@@ -840,13 +966,13 @@ ${cputune_xml}  <features>
     <acpi/>
     <apic/>
   </features>
-  <cpu mode="host-passthrough" check="none" migratable="off">
-    <topology sockets="1" cores="${cpu_cores}" threads="${cpu_threads}"/>
+  <cpu mode="host-passthrough" check="none" migratable="${cpu_migratable}">
+    <topology sockets="1" cores="${cpu_cores}" threads="${cpu_threads}"/>${maxphysaddr_xml}
   </cpu>
   <os>
     <type arch="x86_64" machine="q35">hvm</type>
-    <loader readonly="yes" secure="no" type="pflash">${OVMF_CODE}</loader>
-    <nvram template="${OVMF_VARS_TEMPLATE}">${nvram_path}</nvram>
+    <loader readonly="yes" secure="no" type="pflash">${loader_path}</loader>
+    <nvram${nvram_template_attr}>${nvram_path}</nvram>
     <boot dev="hd"/>
   </os>
   <clock offset="localtime">
@@ -866,6 +992,21 @@ ${cputune_xml}  <features>
     </disk>
     <controller type="usb" model="qemu-xhci" index="0"/>
     <controller type="pci" model="pcie-root" index="0"/>
+    <!-- 14 root ports: up to 6 used today (virtio-blk, xhci, virtio-gpu, GPU VF, virtio-serial, bridged e1000), rest spare for hotplug; raise when adding devices. -->
+    <controller type="pci" model="pcie-root-port"/>
+    <controller type="pci" model="pcie-root-port"/>
+    <controller type="pci" model="pcie-root-port"/>
+    <controller type="pci" model="pcie-root-port"/>
+    <controller type="pci" model="pcie-root-port"/>
+    <controller type="pci" model="pcie-root-port"/>
+    <controller type="pci" model="pcie-root-port"/>
+    <controller type="pci" model="pcie-root-port"/>
+    <controller type="pci" model="pcie-root-port"/>
+    <controller type="pci" model="pcie-root-port"/>
+    <controller type="pci" model="pcie-root-port"/>
+    <controller type="pci" model="pcie-root-port"/>
+    <controller type="pci" model="pcie-root-port"/>
+    <controller type="pci" model="pcie-root-port"/>
 ${net_xml}
 ${usb_tablet_xml}
     <input type="keyboard" bus="ps2"/>
@@ -1041,6 +1182,24 @@ EOF
     fi
 }
 
+# Destroy selected domains in any state that holds guest memory (running, paused, pmsuspended)
+# so their hugepages are free before the pool is sized.
+stop_running_libvirt_domains() {
+    local xml_file="$1"; shift
+    local id name state
+
+    command -v virsh >/dev/null 2>&1 || return 0
+    for id in "$@"; do
+        name=$(get_vm_value "name" "$id" "$xml_file")
+        [[ -n "$name" ]] || continue
+        state=$(virsh -c "${LIBVIRT_URI}" domstate "${name}" 2>/dev/null) || continue
+        if [[ -n "$state" && "$state" != "shut off" ]]; then
+            echo -e "${YELLOW}Stopping ${state} domain before hugepage sizing: ${name}${NC}"
+            virsh -c "${LIBVIRT_URI}" destroy "${name}" 2>/dev/null || true
+        fi
+    done
+}
+
 # Define (and optionally start) a libvirt domain.
 # Any existing domain with the same name is stopped and undefined first.
 launch_vm_libvirt() {
@@ -1170,7 +1329,17 @@ main() {
     total_memory_mb=$(calculate_total_vm_memory_mb "$xml_file" "${selected_vm_ids[@]}") || exit 1
 
     echo -e "${BLUE}Total memory for selected VMs: ${total_memory_mb} MB${NC}"
-    set_hugepages "$total_memory_mb" || exit 1
+    if [[ "$use_virsh" == "true" ]]; then
+        stop_running_libvirt_domains "$xml_file" "${selected_vm_ids[@]}"
+        # --define-only starts nothing: reclaim the stopped domains' pages and request none.
+        if [[ "$define_only" == "true" ]]; then
+            set_hugepages_for_virsh 0 || exit 1
+        else
+            set_hugepages_for_virsh "$total_memory_mb" || exit 1
+        fi
+    else
+        set_hugepages "$total_memory_mb" || exit 1
+    fi
 
     local qemu_major_version
     qemu_major_version=$(get_qemu_major_version)
@@ -1424,6 +1593,8 @@ main() {
             local xml_show_fps
             local xml_max_outputs
             local xml_blob
+            local xml_xres
+            local xml_yres
             local xml_hw_cursor
             local xml_input
             local xml_render_sync
@@ -1445,6 +1616,8 @@ main() {
             xml_show_fps=$(get_vm_display_value "show_fps" "$id" "$xml_file")
             xml_max_outputs=$(get_vm_display_value "max_outputs" "$id" "$xml_file")
             xml_blob=$(get_vm_display_value "blob" "$id" "$xml_file")
+            xml_xres=$(get_vm_display_value "xres" "$id" "$xml_file")
+            xml_yres=$(get_vm_display_value "yres" "$id" "$xml_file")
             xml_hw_cursor=$(get_vm_display_value "hw_cursor" "$id" "$xml_file")
             xml_input=$(get_vm_display_value "input" "$id" "$xml_file")
             xml_render_sync=$(get_vm_display_value "render_sync" "$id" "$xml_file")
@@ -1533,6 +1706,10 @@ main() {
 
             local virtio_device_opts="virtio-vga,max_outputs=${xml_max_outputs},blob=${xml_blob}"
             [[ "${qemu_major_version:-0}" -lt 10 ]] && virtio_device_opts+=",render_sync=${xml_render_sync}"
+            # xres/yres are optional; only applied when both are numeric
+            if [[ "$xml_xres" =~ ^[0-9]+$ && "$xml_yres" =~ ^[0-9]+$ ]]; then
+                virtio_device_opts+=",xres=${xml_xres},yres=${xml_yres}"
+            fi
             virtio_args=(-device "$virtio_device_opts")
 
             # CPU assignment for taskset (optional)

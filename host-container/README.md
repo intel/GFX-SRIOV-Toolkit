@@ -41,7 +41,7 @@ the driver binding step: VFs are bound directly to their PF's native driver
 for VM passthrough.
 
 ```bash
-sudo ./provision-sriov-bind-native.sh -n <num_vfs> [-s <scheduler>] [-e on|off] [-c <config.xml>] [--pci-device <bdf>]
+sudo ./provision-sriov-bind-native.sh -n <num_vfs> [-s <scheduler>] [-e on|off] [-c <config.xml>] [--pci-device <bdf>] [--no-mutter-ignore]
 sudo ./provision-sriov-bind-native.sh --disable
 ```
 
@@ -55,14 +55,53 @@ Options:
 | `-c, --config FILE` | vGPU profile XML (default: `../config/vgpu-profile/bmg-idv-profile.xml`). |
 | `--pci-device DEVICE` | PF PCI address, e.g. `0000:00:02.0` (auto-detected if omitted). |
 | `--disable` | Disable SR-IOV and remove all VFs. |
+| `--no-mutter-ignore` | Do not install the GNOME/mutter udev rule (see below). |
 
 Internally, each VF is temporarily claimed by the inert `vfio-pci` driver
 while GGTT/context/doorbell quotas are written via the PF's GuC interface
 (writing quotas to an already-initialized VF fails), then unbound from
 `vfio-pci` and bound to the native driver once provisioning is complete.
 
+Because the VFs end up initialized by the native driver, `--disable` (and
+re-running the script while VFs exist) currently fails: the kernel rejects
+clearing their quotas (`EIO`) and the script exits with status 1, leaving the
+VFs in place. Until that is handled, disable SR-IOV directly:
+
+```bash
+echo 0 | sudo tee /sys/bus/pci/devices/0000:00:02.0/sriov_numvfs
+```
+
 Verify afterward with `../test-suite/read-sriov-resources.sh` or
 `ls -l /dev/dri` (one card/render pair per VF should appear).
+
+### GNOME desktop
+
+When the VFs are bound to `xe`/`i915`, each one gets its own `/dev/dri/card*`
+and `renderD*` node. GNOME's compositor (mutter) tries to use every new GPU
+it sees; with VF nodes appearing while the desktop runs, gnome-shell crashes
+and the session (including GNOME Remote Desktop) is lost.
+
+To prevent this, the script installs this udev rule before the VFs are bound,
+then reloads the udev rules:
+
+```
+# /etc/udev/rules.d/62-mutter-ignore-sriov-vf.rules
+SUBSYSTEM=="drm", TEST=="device/physfn", TAG+="mutter-device-ignore"
+```
+
+It tags the DRM nodes of every SR-IOV VF (only VFs have `device/physfn`), so
+mutter ignores them. The PF and other GPUs are untouched, and containers
+still open the VF nodes directly. It works the same for VFs bound to `xe` or
+`i915`. Only mutter reads this tag (mutter 42 and later, i.e. Ubuntu 22.04
+and newer). It does not help a GNOME on Xorg session, where Xorg handles the
+GPUs.
+
+Use `--no-mutter-ignore` to skip it. To remove the rule:
+
+```bash
+sudo rm /etc/udev/rules.d/62-mutter-ignore-sriov-vf.rules
+sudo udevadm control --reload-rules
+```
 
 ## build.sh
 
@@ -120,9 +159,10 @@ through the host's X server (`DISPLAY`).
   `XDG_RUNTIME_DIR` and forwards `WAYLAND_DISPLAY` instead. Pair with an
   image built using the matching `build.sh -d` option.
 
-For instance `N`, the container is named `ubuntuN` and mapped to
-`/dev/dri/cardN` / `/dev/dri/renderD$((128+N))` — this assumes VFs enumerate
-sequentially starting at VF1 = `card1`/`renderD129`. Verify with
+For instance `N`, the container is named `ubuntuN` and gets two render nodes,
+each at its own path: the PF (`/dev/dri/renderD128`, needed by Mesa to match
+the compositor's device) and VF `N` (`/dev/dri/renderD$((128+N))`). This
+assumes VFs enumerate sequentially starting at VF1 = `renderD129`. Verify with
 `ls -l /sys/class/drm/card*/device` if your platform enumerates differently,
 and override per run if needed (see below).
 
@@ -138,21 +178,48 @@ Environment overrides:
 | `START_OPENBOX` | unset | Set to `1` to start an Openbox session inside the container (X11 only; only useful on a free/dedicated display). |
 | `FORCE_SOFTWARE_GL` | unset | Set to `1` to force Mesa's `llvmpipe` software renderer instead of hardware acceleration. |
 
-The script also sets `DRI_PRIME` automatically (derived from the VF's PCI
-BDF) so Mesa renders on the VF while presentation uses the host's GPU.
+### GPU selection inside the container
 
-Example, launching against the Wayland image:
+The container sees both the PF and its VF, so each API needs to be pointed at
+the VF. The script sets these variables in every container:
+
+| Variable | Example (`ubuntu1`) | Purpose |
+| --- | --- | --- |
+| `DRI_PRIME` | `pci-0000_00_02_1` | Mesa OpenGL/EGL renders on the VF; presentation stays on the host GPU. |
+| `ZE_AFFINITY_MASK` | `1` | Level Zero/OpenCL (and OpenVINO GPU) only see the VF. Inside the container the PF is GPU 0 and the VF is GPU 1. |
+| `VF_RENDER_NODE` | `/dev/dri/renderD129` | The VF's render node, for apps that need an explicit device (media). |
+
+Resulting default device per API (Wayland image, PTL `xe`, Mesa 26.0.3,
+compute-runtime 26.40, OpenVINO 2026.4.1):
+
+| API / app | Default device | How to get the VF |
+| --- | --- | --- |
+| OpenGL / GLES (`glmark2-wayland`, `es2gears_wayland`) | VF | Automatic (`DRI_PRIME`). |
+| OpenCL (`clinfo`, pyopencl) | VF | Automatic (`ZE_AFFINITY_MASK`). |
+| Level Zero | VF | Automatic (`ZE_AFFINITY_MASK`). |
+| OpenVINO `-d GPU` | VF | Automatic (`ZE_AFFINITY_MASK`); only one GPU is listed. |
+| Vulkan, `vulkaninfo` | VF is GPU 0 | Automatic (`DRI_PRIME`). |
+| Vulkan, `vkcube-wayland` | **PF** | `vkcube-wayland --gpu_number 1`. On Wayland, Mesa's device-select layer picks the compositor's GPU for some apps. |
+| VA-API (`vainfo`, FFmpeg `h264_vaapi`) | **PF** | Name the device: `vainfo --display drm --device $VF_RENDER_NODE`, `ffmpeg -vaapi_device $VF_RENDER_NODE ...`. |
+| GStreamer `va` plugin | **PF** (`vah264enc` etc.) | Use the VF-named elements, e.g. `varenderD129h264enc` / `varenderD129h264dec`. |
+
+Example, launching against the Wayland image. Ubuntu 26.04 uses `sudo-rs`,
+which ignores `sudo -E`, so pass the session variables explicitly:
 ```bash
-IMAGE_TAG=ubuntu24-wayland ./launch-docker.sh -n 1 -d wayland
+sudo XDG_RUNTIME_DIR=/run/user/$(id -u) WAYLAND_DISPLAY=wayland-0 \
+    ./launch-docker.sh -n 1 -d wayland
 ```
 
-Example, verifying a container is really using its VF:
+Example, verifying which GPU a process really uses. The PF and the VF report
+the same renderer string, so check the DRM handles from the host while the
+app runs (`0000:00:02.0` is the PF):
 ```bash
-./launch-docker.sh -n 1
-# inside the container
-glxinfo -B | grep -E "OpenGL vendor|OpenGL renderer"
-lsof -p "$(pidof glmark2)" | grep /dev/dri
+# on the host
+pid=$(pgrep -n glmark2)
+sudo sh -c "grep -h -E 'drm-pdev|drm-cycles-rcs' /proc/$pid/fdinfo/*" | sort | uniq -c
 ```
+Handles on the PF are expected (presentation), but their `drm-cycles-rcs`
+should not increase.
 
 ## start-host-x11.sh / start-host-wayland.sh
 

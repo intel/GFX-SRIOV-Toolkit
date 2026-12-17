@@ -13,11 +13,12 @@
 #   ./create-vm-ubuntu.sh -i <path> [options]
 #   --download_url <url>      URL to download Ubuntu ISO from
 #                            (default: Ubuntu 24.04.4 Desktop ISO)
+#   --ubuntu-version VER       Ubuntu release to install: 24 or 26 (default: 24)
 #   -o, --output-dir DIR      VM output directory (default: /data/vm-images)
 #   -i, --iso-path <path>      Direct path to existing ISO file
 #   -n, --vm-name NAME        VM name and image prefix (default: ubuntu24_1)
 #   --vm-username <name>      Guest VM username (default: user)
-#   --vm-password <pass>      Guest VM password for SSH login (default: user1234)
+#   --vm-password <pass>      Guest VM password for SSH login (or set $VM_PASSWORD)
 #   -s, --vm-size SIZE        VM disk size (default: 50G)
 #   -m, --memory MB           VM memory allocation in MB (default: 8192)
 #                           Hugepages auto-calculated: memory_mb / 2
@@ -87,20 +88,24 @@ initialize_logging() {
 ################################################################################
 
 readonly DEFAULT_UBUNTU_ISO_URL="https://releases.ubuntu.com/24.04.4/ubuntu-24.04.4-desktop-amd64.iso"
+readonly DEFAULT_UBUNTU26_ISO_URL="https://releases.ubuntu.com/26.04.1/ubuntu-26.04.1-desktop-amd64.iso"
 readonly MIN_UBUNTU_DESKTOP_ISO_BYTES=2000000000
 readonly DEFAULT_DOWNLOAD_DIR="/data/vm-images"
 DOWNLOAD_URL="$DEFAULT_UBUNTU_ISO_URL"
+DOWNLOAD_URL_EXPLICIT=false
 DOWNLOAD_DIR=""
 ISO_PATH=""
 VM_IMAGE=""
 VM_NAME="ubuntu24_1"
+VM_NAME_EXPLICIT=false
+UBUNTU_VERSION="24"
 VM_SIZE="50G"
 VM_MEMORY="8192"
 VCPUS="4"
 OVMF_CODE="/usr/share/OVMF/OVMF_CODE_4M.fd"
 OVMF_VARS=""
 VM_USERNAME="user"
-VM_PASSWORD="user1234"
+VM_PASSWORD="${VM_PASSWORD:-}"
 INSTALL_SSH_PORT="${INSTALL_SSH_PORT:-3333}"
 PROXY_URL=""
 FORCE_INSTALL=false
@@ -142,8 +147,10 @@ show_help() {
     echo "                           concurrent VM creations."
     echo "  --download_url <url>     URL to download Ubuntu ISO (saved to --output-dir)"
     echo "                           Default: $DEFAULT_UBUNTU_ISO_URL"
+    echo "  --ubuntu-version VER     Ubuntu release to install: 24 or 26 (default: 24)"
+    echo "                           26 uses: $DEFAULT_UBUNTU26_ISO_URL"
     echo "  --vm-username <name>     Username to create in the guest OS (default: user)"
-    echo "  --vm-password <pass>     Password for the guest OS user (default: user1234)"
+    echo "  --vm-password <pass>     Password for the guest OS user (or set \$VM_PASSWORD)"
     echo "  --ovmf-code <path>       OVMF firmware code file (default: /usr/share/OVMF/OVMF_CODE_4M.fd)"
     echo "  --ovmf-vars <path>       OVMF firmware vars file"
     echo "  --vm-image <path>        Explicit output disk image path"
@@ -159,11 +166,11 @@ show_help() {
     echo
     echo -e "${BOLD}Examples:${NC}"
     echo
-    echo -e "  ${BOLD}${CYAN}Simplest (all defaults, auto-downloads ISO):${NC}"
-    echo "    ./create-vm-ubuntu.sh"
+    echo -e "  ${BOLD}${CYAN}Simplest (password from \$VM_PASSWORD, auto-downloads ISO):${NC}"
+    echo "    VM_PASSWORD=<password> ./create-vm-ubuntu.sh"
     echo
-    echo -e "  ${BOLD}${CYAN}Minimal (uses defaults: user/user1234):${NC}"
-    echo "    ./create-vm-ubuntu.sh -i ./ubuntu-24.04.4-desktop-amd64.iso"
+    echo -e "  ${BOLD}${CYAN}Minimal (default username 'user', password from \$VM_PASSWORD):${NC}"
+    echo "    VM_PASSWORD=<password> ./create-vm-ubuntu.sh -i ./ubuntu-24.04.4-desktop-amd64.iso"
     echo
     echo -e "  ${BOLD}${CYAN}Custom credentials and setup + reboot:${NC}"
     echo "    ./create-vm-ubuntu.sh -i /path/to/ubuntu-24.04.4-desktop-amd64.iso \\"
@@ -182,6 +189,9 @@ show_help() {
     echo
     echo -e "  ${BOLD}${CYAN}Create qcow2 image for libvirt (instead of raw .img for QEMU):${NC}"
     echo "    ./create-vm-ubuntu.sh -i /path/to/ubuntu-24.04.4-desktop-amd64.iso --qcow2"
+    echo
+    echo -e "  ${BOLD}${CYAN}Create a Ubuntu 26 VM (auto-downloads the 26.04.1 ISO):${NC}"
+    echo "    ./create-vm-ubuntu.sh --ubuntu-version 26"
     echo
 }
 
@@ -647,7 +657,7 @@ wait_for_ssh() {
             -o StrictHostKeyChecking=no \
             -o UserKnownHostsFile=/dev/null \
             -o ConnectTimeout=2 \
-            -p "${INSTALL_SSH_PORT}" "${VM_USERNAME}@localhost" "echo SSH_READY" 2>/dev/null | grep -q "SSH_READY"; then
+            -p "${INSTALL_SSH_PORT}" "${VM_USERNAME}@127.0.0.1" "echo SSH_READY" 2>/dev/null | grep -q "SSH_READY"; then
             print_success "SSH is now accessible"
             return 0
         fi
@@ -699,14 +709,14 @@ run_post_boot_provisioning() {
     echo
     print_info "Copying toolkit directory to VM..."
     print_info "  Source: $toolkit_dir"
-    print_info "  Destination: ${VM_USERNAME}@localhost:/tmp/$toolkit_name"
+    print_info "  Destination: ${VM_USERNAME}@127.0.0.1:/tmp/$toolkit_name"
 
     local dir_size
     dir_size=$(du -sh "$toolkit_dir" | cut -f1)
     print_info "  Directory size: $dir_size"
 
     # Copy entire toolkit directory to guest (recursive)
-    if SSHPASS="$VM_PASSWORD" sshpass -e scp -r -o StrictHostKeyChecking=no -o UserKnownHostsFile=/dev/null -P "${INSTALL_SSH_PORT}" "$toolkit_dir" "${VM_USERNAME}@localhost:/tmp/" 2>/dev/null; then
+    if SSHPASS="$VM_PASSWORD" sshpass -e scp -r -o StrictHostKeyChecking=no -o UserKnownHostsFile=/dev/null -P "${INSTALL_SSH_PORT}" "$toolkit_dir" "${VM_USERNAME}@127.0.0.1:/tmp/" 2>/dev/null; then
         print_success "Toolkit directory copied successfully to /tmp/$toolkit_name"
     else
         print_error "Failed to copy toolkit directory"
@@ -744,7 +754,7 @@ run_post_boot_provisioning() {
     echo
 
     # Execute setup script via SSH from the toolkit directory
-    if SSHPASS="$VM_PASSWORD" sshpass -e ssh -o StrictHostKeyChecking=no -o UserKnownHostsFile=/dev/null -p "${INSTALL_SSH_PORT}" "${VM_USERNAME}@localhost" "$install_cmd"; then
+    if SSHPASS="$VM_PASSWORD" sshpass -e ssh -o StrictHostKeyChecking=no -o UserKnownHostsFile=/dev/null -p "${INSTALL_SSH_PORT}" "${VM_USERNAME}@127.0.0.1" "$install_cmd"; then
         echo
         print_success "Setup script executed successfully"
         return 0
@@ -765,7 +775,7 @@ reboot_vm_guest() {
     local reboot_cmd="printf '%s' '$vm_password_b64' | base64 -d | sudo -S -p '' reboot"
     local ssh_output
 
-    ssh_output=$(SSHPASS="$VM_PASSWORD" sshpass -e ssh -o StrictHostKeyChecking=no -o UserKnownHostsFile=/dev/null -o LogLevel=ERROR -p "${INSTALL_SSH_PORT}" "${VM_USERNAME}@localhost" "$reboot_cmd" 2>&1)
+    ssh_output=$(SSHPASS="$VM_PASSWORD" sshpass -e ssh -o StrictHostKeyChecking=no -o UserKnownHostsFile=/dev/null -o LogLevel=ERROR -p "${INSTALL_SSH_PORT}" "${VM_USERNAME}@127.0.0.1" "$reboot_cmd" 2>&1)
     local ssh_status=$?
 
     if [[ $ssh_status -eq 0 ]]; then
@@ -794,7 +804,7 @@ shutdown_vm_guest() {
     local shutdown_cmd="printf '%s' '$vm_password_b64' | base64 -d | sudo -S -p '' shutdown -h now"
     local ssh_output
 
-    ssh_output=$(SSHPASS="$VM_PASSWORD" sshpass -e ssh -o StrictHostKeyChecking=no -o UserKnownHostsFile=/dev/null -o LogLevel=ERROR -p "${INSTALL_SSH_PORT}" "${VM_USERNAME}@localhost" "$shutdown_cmd" 2>&1)
+    ssh_output=$(SSHPASS="$VM_PASSWORD" sshpass -e ssh -o StrictHostKeyChecking=no -o UserKnownHostsFile=/dev/null -o LogLevel=ERROR -p "${INSTALL_SSH_PORT}" "${VM_USERNAME}@127.0.0.1" "$shutdown_cmd" 2>&1)
     local ssh_status=$?
 
     if [[ $ssh_status -eq 0 ]]; then
@@ -820,7 +830,7 @@ print_vm_access_info() {
     echo -e "${GREEN}✓ VM reboot completed${NC}"
     echo
     echo -e "${BLUE}Access your VM:${NC}"
-    echo -e "  ${BOLD}SSH:${NC} ssh -p ${INSTALL_SSH_PORT} ${VM_USERNAME}@localhost"
+    echo -e "  ${BOLD}SSH:${NC} ssh -p ${INSTALL_SSH_PORT} ${VM_USERNAME}@127.0.0.1"
     echo -e "  ${BOLD}Password:${NC} (as specified with --vm-password)"
     echo
     echo -e "  ${BOLD}Display:${NC} GTK window should be visible"
@@ -1007,7 +1017,7 @@ boot_vm() {
         print_success "VM started in background (PID: $qemu_pid)"
         echo
         echo -e "${BLUE}Access your VM:${NC}"
-        echo -e "  ${BOLD}SSH:${NC} ssh -p ${INSTALL_SSH_PORT} ${VM_USERNAME}@localhost"
+        echo -e "  ${BOLD}SSH:${NC} ssh -p ${INSTALL_SSH_PORT} ${VM_USERNAME}@127.0.0.1"
         echo -e "  ${BOLD}Password:${NC} (as specified with --vm-password)"
         echo
         echo -e "  ${BOLD}Display:${NC} GTK window should be visible"
@@ -1231,10 +1241,19 @@ parse_arguments() {
         case "$1" in
             --download_url)
                 DOWNLOAD_URL="$2"
+                DOWNLOAD_URL_EXPLICIT=true
+                shift 2
+                ;;
+            --ubuntu-version)
+                if [[ ! "$2" =~ ^(24|26)$ ]]; then
+                    print_error "--ubuntu-version requires one of: 24, 26"
+                    exit 1
+                fi
+                UBUNTU_VERSION="$2"
                 shift 2
                 ;;
             -o|--output-dir|--download_dir)
-                DOWNLOAD_DIR="$2"
+                DOWNLOAD_DIR="${2%/}"
                 shift 2
                 ;;
             -i|--iso-path)
@@ -1247,6 +1266,7 @@ parse_arguments() {
                 ;;
             -n|--vm-name)
                 VM_NAME="$2"
+                VM_NAME_EXPLICIT=true
                 shift 2
                 ;;
             -s|--vm-size)
@@ -1340,14 +1360,24 @@ main() {
         exit 0
     fi
 
-    # Defaults exist for credentials, but reject explicitly empty values.
+    # --ubuntu-version 26 reuses the same flow as the Ubuntu 24 default, just targeting the 26.04 ISO/name.
+    if [[ "$UBUNTU_VERSION" == "26" ]]; then
+        if [[ "$DOWNLOAD_URL_EXPLICIT" == false && -z "$ISO_PATH" ]]; then
+            DOWNLOAD_URL="$DEFAULT_UBUNTU26_ISO_URL"
+        fi
+        if [[ "$VM_NAME_EXPLICIT" == false ]]; then
+            VM_NAME="ubuntu26_1"
+        fi
+    fi
+
+    # The username has a default; the password must come from --vm-password or $VM_PASSWORD.
     if [[ -z "$VM_USERNAME" ]]; then
         print_error "Invalid value: --vm-username cannot be empty"
         show_help
         exit 1
     fi
     if [[ -z "$VM_PASSWORD" ]]; then
-        print_error "Invalid value: --vm-password cannot be empty"
+        print_error "VM password not set (use --vm-password or the VM_PASSWORD environment variable)"
         show_help
         exit 1
     fi
@@ -1405,15 +1435,22 @@ main() {
         TRACKED_ISO_PATH=""  # download complete; don't remove on later failures
     fi
 
+    # Compare against the remote size only when the ISO came from, or was explicitly tied to,
+    # a URL. With --iso-path alone the default URL says nothing about the user's ISO.
+    local verify_source_url=""
+    if [[ "$ISO_DOWNLOAD_MODE" == true || "$DOWNLOAD_URL_EXPLICIT" == true ]]; then
+        verify_source_url="$DOWNLOAD_URL"
+    fi
+
     # Verify ISO and redownload once if invalid in download mode.
-    if ! verify_iso_file "$ISO_PATH" "$DOWNLOAD_URL"; then
+    if ! verify_iso_file "$ISO_PATH" "$verify_source_url"; then
         if [[ "$ISO_DOWNLOAD_MODE" == true ]]; then
             print_warn "ISO verification failed. Removing and re-downloading: $ISO_PATH"
             rm -f "$ISO_PATH"
             TRACKED_ISO_PATH="$ISO_PATH"  # track the fresh download only
             download_file "$DOWNLOAD_URL" "$ISO_PATH"
             TRACKED_ISO_PATH=""  # download complete
-            verify_iso_file "$ISO_PATH" "$DOWNLOAD_URL" || exit 1
+            verify_iso_file "$ISO_PATH" "$verify_source_url" || exit 1
         else
             exit 1
         fi
@@ -1430,6 +1467,7 @@ main() {
         vm_dir="$(dirname "$VM_IMAGE")"
     else
         vm_dir="${DOWNLOAD_DIR:-$DEFAULT_DOWNLOAD_DIR}"
+        vm_dir="${vm_dir%/}"
         if [[ "$USE_QCOW2" == true ]]; then
             vm_img="${vm_dir}/${VM_NAME}.qcow2"
         else
@@ -1593,10 +1631,15 @@ update_vm_config() {
     echo "[INFO] Monitor Port: $monitor_port"
     echo "[INFO] MAC Address: $mac_address"
 
+    local vm_description="Ubuntu 24.04 Virtual Machine"
+    if [[ "$UBUNTU_VERSION" == "26" ]]; then
+        vm_description="Ubuntu 26.04 Virtual Machine"
+    fi
+
     # Add VM to config
     if add_vm_to_config "$vm_id" "$VM_NAME" "ubuntu" "$VM_MEMORY" "$VCPUS" "2" \
                      "$mac_address" "$OUTPUT_VM_IMAGE" "$ssh_port" "$monitor_port" \
-                     "Ubuntu 24.04 Virtual Machine"; then
+                     "$vm_description"; then
         echo "[OK   ] VM configuration updated successfully"
     else
         print_warn "Failed to update VM configuration automatically"
