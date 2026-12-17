@@ -65,6 +65,12 @@ NC='\033[0m' # No Color
 
 POLL_INTERVAL=2
 SSH_TIMEOUT=15
+# Per-run known_hosts: each guest key is pinned on first connect and verified on later ones.
+SSH_KNOWN_HOSTS="$(mktemp "${TMPDIR:-/tmp}/global-suspend-resume-known-hosts.XXXXXX")" || {
+    echo "Error: cannot create a temporary known_hosts file" >&2
+    exit 1
+}
+trap 'rm -f "$SSH_KNOWN_HOSTS"' EXIT
 DEFAULT_USERNAME="user"
 DEFAULT_DURATION=20
 DEFAULT_TIMEOUT=300
@@ -183,7 +189,7 @@ get_vm_value() {
 
 vm_ssh() {
     SSHPASS="$password" timeout "$SSH_TIMEOUT" sshpass -e ssh \
-        -o StrictHostKeyChecking=no -o UserKnownHostsFile=/dev/null \
+        -o StrictHostKeyChecking=accept-new -o UserKnownHostsFile="$SSH_KNOWN_HOSTS" \
         -o LogLevel=ERROR -o ConnectTimeout=5 \
         -o PubkeyAuthentication=no \
         -o PreferredAuthentications=password,keyboard-interactive \

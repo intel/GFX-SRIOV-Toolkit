@@ -40,7 +40,7 @@ get_vm_field_by_name() {
     local config="$3"
 
     [[ ! -f "$config" ]] && return 1
-    grep -A 100 "<name>${vm_name}</name>" "$config" | grep -m 1 "<${field}>" | grep -oP "(?<=<${field}>)[^<]+"
+    grep -F -A 100 -- "<name>${vm_name}</name>" "$config" | grep -m 1 "<${field}>" | grep -oP "(?<=<${field}>)[^<]+"
 }
 
 ################################################################################
@@ -151,7 +151,7 @@ vm_name_exists() {
         return 1
     fi
 
-    grep -q "<name>${vm_name}</name>" "$CONFIG_FILE"
+    grep -Fq -- "<name>${vm_name}</name>" "$CONFIG_FILE"
 }
 
 # Check if MAC address already exists

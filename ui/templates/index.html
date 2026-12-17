@@ -2327,7 +2327,11 @@
         // the resolved tier so the user can see what will be provisioned -- on
         // BMG, 24 resolves to Bmg_24, which is 1 VF with 20 GiB of memory.
         const profile = getSelectedProfile();
-        const tiers   = (profile && profile.tiers) || [];
+        if (!profile) {
+            showHint('');
+            return true;
+        }
+        const tiers   = profile.tiers || [];
         if (tiers.length) {
             const tier = resolveProfileTier(profile, n);
             if (!tier) {
@@ -2948,12 +2952,13 @@
 
     // libvirt-only controls, routed to /api/vm/libvirt/<action>.
     async function runLibvirtAction(action, label) {
-        if (!selectedVM) return;
+        if (!selectedVM) return false;
         try {
             const d = await postJSON('/api/vm/libvirt/' + action, { vm_name: selectedVM.name, vm_type: selectedVM.type });
-            if (d.success) { monitorOperation(d.operation_id); showToast(label, label + ' ' + selectedVM.name + '…', 'info', d.operation_id); setTimeout(refreshStatus, 3000); }
-            else showToast('Failed', d.error || (label + ' failed'), 'error');
-        } catch (e) { showToast('Error', e.message, 'error'); }
+            if (d.success) { monitorOperation(d.operation_id); showToast(label, label + ' ' + selectedVM.name + '…', 'info', d.operation_id); setTimeout(refreshStatus, 3000); return true; }
+            showToast('Failed', d.error || (label + ' failed'), 'error');
+            return false;
+        } catch (e) { showToast('Error', e.message, 'error'); return false; }
     }
     function wakeupSelectedVM()  { return runLibvirtAction('wakeup', 'Waking up'); }
     function resetSelectedVM()   { return runLibvirtAction('reset', 'Resetting'); }
@@ -3402,7 +3407,7 @@
             }
             const r = await fetch(url);
             const d = await r.json();
-            if (d.error) { if (!silent) showToast('Error', d.error, 'error'); return; }
+            if (d.error) { if (!silent) showToast('Error', d.error, 'error'); return false; }
             const setVal = (id, v) => { if (v !== undefined && v !== null) { const el = document.getElementById(id); if (el) el.value = v; } };
             // OS Type comes from the master XML (windows/ubuntu); keep it in sync with the selected VM
             if (d.vm?.os_type) setVal('vm-os-type', d.vm.os_type.toLowerCase());
@@ -3450,7 +3455,8 @@
             // Disable Auto Configure until user edits something
             const acBtn = document.getElementById('auto-configure-btn');
             if (acBtn) acBtn.disabled = true;
-        } catch (e) { if (!silent) showToast('Error', e.message, 'error'); }
+            return true;
+        } catch (e) { if (!silent) showToast('Error', e.message, 'error'); return false; }
     }
 
     function markAdvancedDirty() {
@@ -4026,8 +4032,8 @@
         try {
             const r    = await fetch('/api/browse-files?path=' + encodeURIComponent(currentBrowserPath));
             const data = await r.json();
-            if (data.error) { list.innerHTML = '<div style="padding:40px;text-align:center;color:var(--red);">' + data.error + '</div>'; return; }
-            if (!data.items.length) { list.innerHTML = '<div style="padding:40px;text-align:center;color:#9ca3af;">Empty directory</div>'; return; }
+            if (data.error) { list.innerHTML = '<div style="padding:40px;text-align:center;color:var(--red);">' + data.error + '</div>'; return false; }
+            if (!data.items.length) { list.innerHTML = '<div style="padding:40px;text-align:center;color:#9ca3af;">Empty directory</div>'; return true; }
             list.innerHTML = '';
             data.items.forEach(item => {
                 const el  = document.createElement('div');
@@ -4038,7 +4044,8 @@
                 el.onclick = () => item.type === 'directory' ? loadDirectory(item.path) : (selectable ? selectFile(item.path) : null);
                 list.appendChild(el);
             });
-        } catch (e) { list.innerHTML = '<div style="padding:40px;text-align:center;color:var(--red);">Error: ' + e.message + '</div>'; }
+            return true;
+        } catch (e) { list.innerHTML = '<div style="padding:40px;text-align:center;color:var(--red);">Error: ' + e.message + '</div>'; return false; }
     }
 
     function navigateToParent() {
@@ -4069,7 +4076,7 @@
 
         const icons = { success: '✅', error: '❌', warning: '⚠️', info: 'ℹ️' };
         const toast = document.createElement('div');
-        toast.className = 'toast ' + (type || 'info') + (operationId ? ' clickable' : '');
+        toast.className = 'toast ' + type + (operationId ? ' clickable' : '');
 
         const safeTitle   = (title   || '').toString();
         const safeMessage = (message || '').toString();

@@ -117,9 +117,15 @@ guest_resolve_endpoint() {
     GUEST_PORT=22
 }
 
-# The guest changes host keys on every reinstall, so keys are neither stored nor checked
+# Per-run known_hosts: a guest key is trusted on first connect and verified on later ones in
+# the same run, so a changed key aborts the connection. The file is created here, not lazily,
+# because guest_ssh also runs inside command substitutions, which cannot pass a variable back.
+GUEST_KNOWN_HOSTS="$(mktemp "${TMPDIR:-/tmp}/guest-known-hosts.XXXXXX")" || { echo "Cannot create a temporary known_hosts file" >&2; exit 1; }
+guest_cleanup_known_hosts() { rm -f -- "$GUEST_KNOWN_HOSTS"; }
+trap guest_cleanup_known_hosts EXIT
+
 guest_ssh_opts=(
-    -o StrictHostKeyChecking=no -o UserKnownHostsFile=/dev/null
+    -o StrictHostKeyChecking=accept-new -o "UserKnownHostsFile=${GUEST_KNOWN_HOSTS}"
     -o LogLevel=ERROR -o ConnectTimeout=5
     -o PubkeyAuthentication=no
     -o "PreferredAuthentications=password,keyboard-interactive"

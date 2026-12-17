@@ -4,7 +4,7 @@
 
 import os
 import json
-import subprocess
+import subprocess  # nosec B404 - only argv-list calls without a shell are made
 import threading
 import time
 import shlex
@@ -13,12 +13,17 @@ import functools
 from flask import Flask, render_template, request, jsonify, Response
 from datetime import datetime
 import re
+import logging
+import shutil
+# ET only builds and serializes trees; every parse goes through defusedxml.
+import xml.etree.ElementTree as ET  # nosec B405
+from defusedxml import ElementTree as DefusedET
 
 app = Flask(__name__)
 
 
-def xauthority_env_arg():
-    """Return 'XAUTHORITY=<file> ' for sudo, or '' when no cookie file exists (xhost covers that case)."""
+def xauthority_env_args():
+    """Return ['XAUTHORITY=<file>'] for sudo, or [] when no cookie file exists (xhost covers that case)."""
     import glob
     candidates = [
         os.environ.get('XAUTHORITY'),
@@ -27,8 +32,154 @@ def xauthority_env_arg():
     ]
     for path in candidates:
         if path and os.path.isfile(path):
-            return f'XAUTHORITY={shlex.quote(path)} '
-    return ''
+            return [f'XAUTHORITY={path}']
+    return []
+
+
+# ---------------------------------------------------------------------------
+# Input validators and command helpers. Every external command is run as an
+# argv list (never through a shell), and anything that came from a request is
+# checked against an allow-list first.
+# ---------------------------------------------------------------------------
+VM_NAME_RE = re.compile(r'[A-Za-z0-9_][A-Za-z0-9_.-]{0,127}')
+SCHEDULER_RE = re.compile(r'[A-Za-z0-9_][A-Za-z0-9_.-]{0,63}')
+ECC_MODE_RE = re.compile(r'[A-Za-z0-9_][A-Za-z0-9_-]{0,15}')
+DISK_SIZE_RE = re.compile(r'[0-9]+(\.[0-9]+)?[A-Za-z]{0,3}')
+PROXY_RE = re.compile(r"[A-Za-z0-9][A-Za-z0-9._~:/?#@%+=,\[\]-]{0,1023}")
+POSITIVE_INT_RE = re.compile(r'[0-9]{1,9}')
+
+
+def is_valid_vm_name(value):
+    """Strict name for a NEW VM, and for any name that becomes part of a file path."""
+    return isinstance(value, str) and VM_NAME_RE.fullmatch(value) is not None
+
+
+def is_valid_existing_vm_name(value):
+    """Name of an EXISTING libvirt domain. Passed as a single argv element, so spaces and
+    punctuation are fine; only empty, over-long, control-character, option-like or
+    padded names are refused."""
+    return (isinstance(value, str) and 0 < len(value) <= 255
+            and not any(ord(c) < 32 or ord(c) == 127 for c in value)
+            and not value.startswith('-')
+            and value == value.strip())
+
+
+def is_deletable_vm_name(value):
+    """A VM name that is safe to turn into file names for delete: no '.', '..' or path separators."""
+    return (is_valid_existing_vm_name(value) and value not in ('.', '..')
+            and '/' not in value and '\\' not in value)
+
+
+def is_valid_token(value, pattern):
+    """True for a str that matches the allow-list `pattern` completely."""
+    return isinstance(value, str) and pattern.fullmatch(value) is not None
+
+
+def is_valid_path_arg(value):
+    """A file path safe to pass as one argv element: no NUL/control characters, not an option."""
+    return (isinstance(value, str) and bool(value) and not value.startswith('-')
+            and not any(ord(c) < 32 for c in value))
+
+
+def parse_pid(value):
+    """Return a positive int PID from an int or digit string, else None."""
+    text = str(value).strip() if isinstance(value, (int, str)) and not isinstance(value, bool) else ''
+    if POSITIVE_INT_RE.fullmatch(text) and int(text) > 0:
+        return int(text)
+    return None
+
+
+def resolve_tool(name):
+    """Absolute path of an executable found on PATH, or the bare name if it is not found."""
+    return shutil.which(name) or name
+
+
+def allow_root_x_access(env=None):
+    """Best-effort `xhost +local:root`; output is discarded and failures are ignored."""
+    try:
+        subprocess.run([resolve_tool('xhost'), '+local:root'], stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL,  # nosec B603 - argv list, no shell, inputs validated
+                       stderr=subprocess.DEVNULL, env=env, timeout=10)
+    except (OSError, subprocess.SubprocessError):
+        pass
+
+
+def stream_command(argv, emit, env=None, stderr_to_output=True):
+    """Run argv (no shell), pass each output line to emit(), and return the exit code."""
+    try:
+        process = subprocess.Popen(  # nosec B603 - argv list, no shell, inputs validated
+            argv,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.STDOUT if stderr_to_output else subprocess.DEVNULL,
+            text=True,
+            bufsize=1,
+            env=env
+        )
+    except OSError as e:
+        emit(f'{argv[0]}: {e}')
+        return 127
+    for line in iter(process.stdout.readline, ''):
+        if line:
+            emit(line.rstrip())
+    process.wait()
+    return process.returncode
+
+
+def run_quiet(argv, env=None):
+    """Run argv (no shell) with stderr discarded; return (exit code, stdout). 127 when it cannot start."""
+    try:
+        result = subprocess.run(argv, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, text=True, env=env)  # nosec B603 - argv list, no shell, inputs validated
+    except OSError:
+        return 127, ''
+    return result.returncode, result.stdout
+
+
+def x_session_plan(argv):
+    """Plan for run_command_async: allow root on the X display, then run argv (the old `xhost ... || true && argv`)."""
+    def plan(emit, env):
+        allow_root_x_access(env)
+        return stream_command(argv, emit, env)
+    return plan
+
+
+def qemu_ps_output(timeout=5):
+    """`ps aux` lines that mention qemu-system-x86_64, minus any grep line (same as the old pipeline)."""
+    result = subprocess.run([resolve_tool('ps'), 'aux'], capture_output=True, text=True, timeout=timeout)  # nosec B603 - argv list, no shell, inputs validated
+    lines = [ln for ln in result.stdout.split('\n')
+             if 'qemu-system-x86_64' in ln and 'grep' not in ln]
+    return '\n'.join(lines) + ('\n' if lines else '')
+
+
+def cpuinfo_model_name():
+    """First 'model name' value of /proc/cpuinfo, or 'N/A'."""
+    try:
+        with open('/proc/cpuinfo') as f:
+            for ln in f:
+                if 'model name' in ln:
+                    parts = ln.rstrip('\n').split(':')
+                    return (parts[1] if len(parts) > 1 else ln).strip() or 'N/A'
+    except OSError:
+        pass
+    return 'N/A'
+
+
+def find_files(roots, accept, maxdepth=2):
+    """Regular files (not symlinks) up to `maxdepth` levels under roots whose basename passes accept()."""
+    found = []
+    for root in roots:
+        if not os.path.isdir(root):
+            continue
+        for current, dirs, files in os.walk(root):
+            rel = os.path.relpath(current, root)
+            depth = 1 if rel == '.' else rel.count(os.sep) + 2
+            for name in files:
+                path = os.path.join(current, name)
+                if depth <= maxdepth and accept(name) and os.path.isfile(path) and not os.path.islink(path):
+                    found.append(path)
+            if depth >= maxdepth:
+                dirs[:] = []
+    return found
+
+log = logging.getLogger(__name__)
 
 # Configuration - Auto-detect libvirt-int path (parent directory of ui/)
 SCRIPT_DIR = os.path.dirname(os.path.abspath(__file__))
@@ -41,7 +192,7 @@ LAUNCH_VM_SCRIPT = os.path.join(LIBVIRT_INT_PATH, "scripts", "launch-vm.sh")
 LAUNCH_METHODS = ('qemu', 'libvirt')
 LIBVIRT_URI = 'qemu:///system'
 # Without an explicit URI a non-root UI process talks to qemu:///session and sees no domains.
-VIRSH = f"virsh --connect {LIBVIRT_URI}"
+VIRSH = ['virsh', '--connect', LIBVIRT_URI]
 # Mirrors VIRTIO_ISO_SEARCH_PATHS in scripts/create-vm-win.sh.
 VIRTIO_ISO_SEARCH_PATHS = (
     '/data/vm-images/virtio-win.iso',
@@ -71,7 +222,7 @@ def find_available_port(start_port, end_port):
     for port in range(start_port, end_port + 1):
         try:
             with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as s:
-                s.bind(('', port))
+                s.bind(('127.0.0.1', port))
                 return port
         except OSError:
             continue
@@ -88,6 +239,9 @@ def get_next_operation_id():
 def run_command_async(operation_id, command, description, on_success=None):
     """Run a command asynchronously and track output.
 
+    `command` is an argv list (run without a shell) or a callable
+    command(emit, env) -> exit code for multi-step work done in Python.
+
     on_success() runs after a zero exit and may return a follow-up operation id,
     which is exposed as next_operation_id before the status flips to completed.
     """
@@ -96,7 +250,7 @@ def run_command_async(operation_id, command, description, on_success=None):
         'description': description,
         'output': [],
         'start_time': datetime.now().isoformat(),
-        'command': command
+        'command': description if callable(command) else shlex.join(command)
     }
 
     def execute():
@@ -108,23 +262,13 @@ def run_command_async(operation_id, command, description, on_success=None):
             if 'XAUTHORITY' not in env and os.path.exists(os.path.expanduser('~/.Xauthority')):
                 env['XAUTHORITY'] = os.path.expanduser('~/.Xauthority')
 
-            process = subprocess.Popen(
-                command,
-                shell=True,
-                stdout=subprocess.PIPE,
-                stderr=subprocess.STDOUT,
-                text=True,
-                bufsize=1,
-                env=env
-            )
+            def emit(line):
+                operations[operation_id]['output'].append(line)
 
-            for line in iter(process.stdout.readline, ''):
-                if line:
-                    operations[operation_id]['output'].append(line.rstrip())
-
-            process.wait()
-
-            returncode = process.returncode
+            if callable(command):
+                returncode = command(emit, env)
+            else:
+                returncode = stream_command(command, emit, env=env)
             if returncode == 0 and on_success:
                 try:
                     next_id = on_success()
@@ -181,10 +325,9 @@ def read_profile_tiers(xml_path):
     VFCount (Bmg_24 = 1 VF x 20 GiB ... Bmg_6 = 4 VFs x 5 GiB), so the selector
     and the number of VFs actually provisioned are deliberately distinct.
     """
-    import xml.etree.ElementTree as ET
     tiers = []
     try:
-        root = ET.parse(xml_path).getroot()
+        root = DefusedET.parse(xml_path).getroot()
     except Exception:
         return tiers
     for el in (root.find('.//vGPUResources/Profile') or []):
@@ -228,15 +371,11 @@ def check_sriov_status():
     """Check if SR-IOV is currently enabled"""
     try:
         # Check for Intel GPU
-        result = subprocess.run(
-            "ls /sys/bus/pci/devices/*/sriov_numvfs 2>/dev/null | head -1",
-            shell=True,
-            capture_output=True,
-            text=True
-        )
+        import glob
+        matches = sorted(glob.glob('/sys/bus/pci/devices/*/sriov_numvfs'))
 
-        if result.stdout.strip():
-            sriov_file = result.stdout.strip()
+        if matches:
+            sriov_file = matches[0]
             with open(sriov_file, 'r') as f:
                 num_vfs = int(f.read().strip())
                 return {
@@ -272,10 +411,9 @@ def sriov_not_provisioned_response(action='starting a VM'):
 
 def get_os_type_map():
     """Map VM name -> os_type from the master XML config."""
-    import xml.etree.ElementTree as ET
     os_types = {}
     try:
-        tree = ET.parse(CONFIG_XML)
+        tree = DefusedET.parse(CONFIG_XML)
         root = tree.getroot()
         for vm_el in root.findall('.//vm'):
             name_el = vm_el.find('name')
@@ -317,8 +455,8 @@ CLEARABLE_CONFIG_FIELDS = ('description',)
 def run_config_manager(args, timeout=30):
     """Run vm-config-manager.sh with an argv list (no shell) and capture output.
 
-    Returns (returncode, stdout, stderr). Using an argv list instead of
-    shell=True keeps user-supplied values (names, descriptions, paths) out of
+    Returns (returncode, stdout, stderr). Using an argv list instead of a
+    shell keeps user-supplied values (names, descriptions, paths) out of
     a shell interpreter entirely, avoiding command injection.
     """
     cmd = ['bash', VM_CONFIG_MANAGER] + [str(a) for a in args]
@@ -329,7 +467,7 @@ def run_config_manager(args, timeout=30):
     env['CONFIG_FILE'] = MASTER_CONFIG_XML
     env['TEMPLATE_FILE'] = TEMPLATE_CONFIG_XML
     try:
-        result = subprocess.run(cmd, capture_output=True, text=True, timeout=timeout, env=env)
+        result = subprocess.run(cmd, capture_output=True, text=True, timeout=timeout, env=env)  # nosec B603 - argv list, no shell, inputs validated
         return result.returncode, result.stdout.strip(), result.stderr.strip()
     except subprocess.TimeoutExpired:
         return 1, '', 'vm-config-manager.sh command timed out'
@@ -351,12 +489,11 @@ def ensure_master_config_ready():
 
 def get_master_config_vms():
     """Parse the master VM config XML into a list of plain dicts."""
-    import xml.etree.ElementTree as ET
     vms = []
     if not os.path.exists(MASTER_CONFIG_XML):
         return vms
     try:
-        root = ET.parse(MASTER_CONFIG_XML).getroot()
+        root = DefusedET.parse(MASTER_CONFIG_XML).getroot()
         for vm_el in root.findall('.//virtual_machines/vm'):
             vm = {'id': vm_el.get('id', '')}
             for tag in ('name', 'os_type', 'memory_size', 'cpu_cores', 'cpu_threads',
@@ -426,15 +563,9 @@ def get_vm_list():
 
     # Check QEMU VMs (running only)
     try:
-        result = subprocess.run(
-            "ps aux | grep qemu-system-x86_64 | grep -v grep",
-            shell=True,
-            capture_output=True,
-            text=True,
-            timeout=5
-        )
+        ps_stdout = qemu_ps_output()
 
-        for line in result.stdout.split('\n'):
+        for line in ps_stdout.split('\n'):
             if line and 'qemu-system-x86_64' in line:
                 pid = line.split()[1]
 
@@ -498,7 +629,7 @@ def get_vm_list():
     # Check libvirt VMs (all - running and stopped)
     try:
         # Use --name flag to get just names, which is more reliable
-        listing = run_virsh("list --all --name")
+        listing = run_virsh(["list", "--all", "--name"])
 
         # Get names first
         vm_names = [name.strip() for name in (listing or '').split('\n') if name.strip()]
@@ -512,10 +643,10 @@ def get_vm_list():
                 continue
             try:
                 # Get state
-                state = (run_virsh(f"domstate {shlex.quote(vm_name)}") or '').strip() or 'unknown'
+                state = (run_virsh(["domstate", vm_name]) or '').strip() or 'unknown'
 
                 # Get domain ID if running
-                vm_id = (run_virsh(f"domid {shlex.quote(vm_name)}") or '').strip() or '-'
+                vm_id = (run_virsh(["domid", vm_name]) or '').strip() or '-'
 
                 display_mode, spice_port = libvirt_display.get(vm_name, (None, None))
 
@@ -562,14 +693,8 @@ def get_vm_list():
         vm_dirs = ['/data/vm-images', '/home/user']
         for vm_dir in vm_dirs:
             if os.path.exists(vm_dir):
-                result = subprocess.run(
-                    f"find {vm_dir} -maxdepth 2 -type f \\( -name '*.img' -o -name '*.qcow2' \\) 2>/dev/null",
-                    shell=True,
-                    capture_output=True,
-                    text=True,
-                    timeout=5
-                )
-                for disk_path in result.stdout.split('\n'):
+                disk_files = find_files([vm_dir], lambda n: n.endswith(('.img', '.qcow2')))
+                for disk_path in disk_files:
                     if disk_path.strip():
                         disk_name = os.path.basename(disk_path).replace('.img', '').replace('.qcow2', '')
                         # Skip common installer/base images
@@ -660,17 +785,19 @@ def get_system_info():
         except Exception:
             return default
 
-    def run_cmd(cmd, default='N/A'):
+    def run_cmd(cmd, default='N/A', pick=None):
+        # cmd is an argv list; pick filters the output lines in Python (replaces pipes like | head -1).
         try:
-            r = subprocess.run(cmd, shell=True, capture_output=True, text=True, timeout=6)
-            return r.stdout.strip() or default
+            r = subprocess.run(cmd, capture_output=True, text=True, timeout=6)  # nosec B603 - argv list, no shell, inputs validated
+            out = pick(r.stdout.splitlines()) if pick else r.stdout
+            return out.strip() or default
         except Exception:
             return default
 
     info = {}
 
     # Hostname & OS
-    info['hostname'] = run_cmd('hostname', platform.node())
+    info['hostname'] = run_cmd(['hostname'], platform.node())
     os_name = 'N/A'
     try:
         with open('/etc/os-release') as f:
@@ -681,27 +808,27 @@ def get_system_info():
     except Exception:
         os_name = platform.version()
     info['os'] = os_name
-    info['kernel'] = run_cmd('uname -r', platform.release())
-    info['uptime'] = run_cmd("uptime -p", 'N/A')
+    info['kernel'] = run_cmd(['uname', '-r'], platform.release())
+    info['uptime'] = run_cmd(['uptime', '-p'], 'N/A')
     # head -1 because --version also prints a copyright line, and run_cmd
     # returns the whole of stdout. Falls back to 'N/A' when QEMU is absent,
     # which the UI's row() helper then omits entirely.
-    info['qemu_version'] = run_cmd("qemu-system-x86_64 --version 2>/dev/null | head -1")
+    info['qemu_version'] = run_cmd(['qemu-system-x86_64', '--version'], pick=lambda ls: ls[0] if ls else '')
 
     # CPU — parse lscpu
-    lscpu_out = run_cmd('lscpu')
+    lscpu_out = run_cmd(['lscpu'])
     lscpu = {}
     for line in lscpu_out.splitlines():
         if ':' in line:
             k, v = line.split(':', 1)
             lscpu[k.strip()] = v.strip()
 
-    info['cpu_model']           = lscpu.get('Model name', run_cmd("grep 'model name' /proc/cpuinfo | head -1 | cut -d: -f2").strip())
+    info['cpu_model']           = lscpu.get('Model name', cpuinfo_model_name())
     info['cpu_architecture']    = lscpu.get('Architecture', 'N/A')
     info['cpu_sockets']         = lscpu.get('Socket(s)', '1')
     info['cpu_cores_per_socket']= lscpu.get('Core(s) per socket', 'N/A')
     info['cpu_threads_per_core']= lscpu.get('Thread(s) per core', 'N/A')
-    info['cpu_total_threads']   = lscpu.get('CPU(s)', run_cmd('nproc'))
+    info['cpu_total_threads']   = lscpu.get('CPU(s)', run_cmd(['nproc']))
     info['cpu_freq_max_mhz']    = lscpu.get('CPU max MHz', lscpu.get('CPU MHz', 'N/A'))
     info['cpu_cache_l3']        = lscpu.get('L3 cache', 'N/A')
     info['cpu_virtualization']  = lscpu.get('Virtualization', 'N/A')
@@ -730,7 +857,8 @@ def get_system_info():
     info['bios_date']       = read_sysfs('/sys/class/dmi/id/bios_date')
 
     # GPU(s)
-    gpu_raw = run_cmd("lspci | grep -iE 'VGA|Display|3D controller'")
+    gpu_raw = run_cmd(['lspci'], pick=lambda ls: '\n'.join(
+        ln for ln in ls if re.search('VGA|Display|3D controller', ln, re.I)))
     gpus = []
     if gpu_raw and gpu_raw != 'N/A':
         for ln in gpu_raw.splitlines():
@@ -774,7 +902,7 @@ def get_system_info():
                 _eu_count = str(_eu_per * _subslice)
                 break
     except Exception:
-        pass
+        log.debug('GPU EU count probe failed', exc_info=True)
     info['gpu_eu_count'] = _eu_count
 
     # Connected displays via xrandr --listmonitors
@@ -783,9 +911,9 @@ def get_system_info():
         _env = os.environ.copy()
         if 'DISPLAY' not in _env:
             _env['DISPLAY'] = ':0'
-        _xr = subprocess.run(
-            'xrandr --listmonitors 2>/dev/null',
-            shell=True, capture_output=True, text=True, timeout=5, env=_env
+        _xr = subprocess.run(  # nosec B603 - argv list, no shell, inputs validated
+            [resolve_tool('xrandr'), '--listmonitors'],
+            capture_output=True, text=True, timeout=5, env=_env
         )
         _monitors_raw = _xr.stdout.strip()
         for _line in _monitors_raw.splitlines():
@@ -804,16 +932,16 @@ def get_system_info():
                         _ph = _p.split('x')[1].split('+')[0].split('/')[0]
                         _res = f"{_pw}x{_ph}"
                     except Exception:
-                        pass
+                        log.debug('Could not parse monitor resolution', exc_info=True)
                     break
             _monitors.append({'name': _display_name, 'resolution': _res, 'primary': '*' in _line})
     except Exception:
-        pass
+        log.debug('Monitor probe failed', exc_info=True)
     info['monitors'] = _monitors
     info['monitors_raw'] = _monitors_raw
 
     # Storage (root fs)
-    df_out = run_cmd("df -h / | tail -1")
+    df_out = run_cmd(['df', '-h', '/'], pick=lambda ls: ls[-1] if ls else '')
     if df_out and df_out != 'N/A':
         parts = df_out.split()
         if len(parts) >= 4:
@@ -836,7 +964,7 @@ def get_grub_max_vfs():
         if m:
             return jsonify({'max_vfs': int(m.group(1))})
     except Exception:
-        pass
+        log.debug('Could not read max_vfs from the kernel command line', exc_info=True)
     return jsonify({'max_vfs': None})
 
 
@@ -853,14 +981,13 @@ def get_status():
 @app.route('/api/sriov/profiles')
 def get_sriov_profiles():
     """List available vGPU profile XMLs with their metadata"""
-    import xml.etree.ElementTree as ET
     import glob
     results = []
     for xml_path in sorted(glob.glob(os.path.join(VGPU_PROFILE_DIR, '*.xml'))):
         fname = os.path.basename(xml_path)
         scheduling = {}
         try:
-            root = ET.parse(xml_path).getroot()
+            root = DefusedET.parse(xml_path).getroot()
             schedulers = [child.tag for child in (root.find('.//vGPUScheduler/Profile') or [])]
             default_sched = (root.findtext('.//vGPUScheduler/Default') or '').strip()
             vf_counts = sorted(set(
@@ -930,14 +1057,21 @@ def provision_sriov():
             return jsonify({'success': False, 'error': err, 'undefined_tier': True}), 400
         num_vfs = tier['vf_count']
 
-    # Build command
-    cmd = f"sudo {PROVISION_SCRIPT} -n {num_vfs}"
+    # Build command (argv list, no shell)
+    if scheduler and not is_valid_token(scheduler, SCHEDULER_RE):
+        return jsonify({'success': False, 'error': 'Invalid scheduler name'}), 400
+    if ecc_mode and not is_valid_token(ecc_mode, ECC_MODE_RE):
+        return jsonify({'success': False, 'error': 'Invalid ECC mode'}), 400
+    if profile and not is_valid_path_arg(profile):
+        return jsonify({'success': False, 'error': 'Invalid profile path'}), 400
+
+    cmd = ['sudo', PROVISION_SCRIPT, '-n', str(num_vfs)]
     if profile:
-        cmd += f" -c {shlex.quote(profile)}"
+        cmd += ['-c', profile]
     if scheduler:
-        cmd += f" -s {shlex.quote(scheduler)}"
+        cmd += ['-s', scheduler]
     if ecc_mode:
-        cmd += f" -e {shlex.quote(ecc_mode)}"
+        cmd += ['-e', ecc_mode]
 
     desc = f"Provisioning SR-IOV with {num_vfs} VFs"
     if tier:
@@ -965,7 +1099,7 @@ def disable_sriov():
                              'launch_method': vm.get('launch_method')} for vm in active],
         }), 409
 
-    cmd = f"sudo {PROVISION_SCRIPT} --disable"
+    cmd = ['sudo', PROVISION_SCRIPT, '--disable']
 
     operation_id = run_command_async(
         get_next_operation_id(),
@@ -1009,10 +1143,22 @@ def create_vm():
         if not libvirt['ready']:
             return jsonify({'success': False, 'error': libvirt['error']}), 400
 
+    # Everything below goes to the create scripts as argv values; check each first.
+    if not is_valid_vm_name(vm_name):
+        return jsonify({'success': False, 'error': 'Invalid VM name'}), 400
+    if not is_valid_token(str(disk_size), DISK_SIZE_RE):
+        return jsonify({'success': False, 'error': 'Invalid disk size'}), 400
+    if not is_valid_token(str(memory), POSITIVE_INT_RE) or not is_valid_token(str(cpus), POSITIVE_INT_RE):
+        return jsonify({'success': False, 'error': 'Memory and CPU count must be whole numbers'}), 400
+    if iso_path and iso_path.strip() and not is_valid_path_arg(iso_path):
+        return jsonify({'success': False, 'error': 'Invalid ISO path'}), 400
+    if proxy and proxy.strip() and not is_valid_token(proxy.strip(), PROXY_RE):
+        return jsonify({'success': False, 'error': 'Invalid proxy URL'}), 400
+    if virtio_iso and not is_valid_path_arg(virtio_iso):
+        return jsonify({'success': False, 'error': 'Invalid virtio-win ISO path'}), 400
+
     # Build the appropriate command based on OS type
     if os_type == 'ubuntu':
-        import shlex
-
         # The Ubuntu installer forwards a host port to the guest's sshd so the
         # script can drive the post-install setup. It used to be hardcoded to
         # 3333, so a second create failed while another was running -- and the
@@ -1026,11 +1172,10 @@ def create_vm():
                          'Wait for an in-progress VM creation to finish.'
             }), 409
 
-        # Allow root to use the X display, then run the script with DISPLAY/XAUTHORITY
-        # passed explicitly through sudo so the internal `sudo -E qemu-system-x86_64`
-        # inside the script can open the GTK window.
-        cmd  = "xhost +local:root > /dev/null 2>&1 || true && "
-        cmd += f"sudo -E DISPLAY=:0 {xauthority_env_arg()}{CREATE_VM_UBUNTU}"
+        # Allow root to use the X display (done by x_session_plan), then run the
+        # script with DISPLAY/XAUTHORITY passed explicitly through sudo so the
+        # internal `sudo -E qemu-system-x86_64` inside the script can open the GTK window.
+        cmd = ['sudo', '-E', 'DISPLAY=:0'] + xauthority_env_args() + [CREATE_VM_UBUNTU]
 
         # Only add -i flag if ISO path is provided
         # If not provided, the script will auto-download from default URL
@@ -1038,22 +1183,21 @@ def create_vm():
             # Validate that the provided ISO path exists
             if not os.path.exists(iso_path):
                 return jsonify({'success': False, 'error': f'ISO file not found: {iso_path}'}), 400
-            cmd += f" -i {shlex.quote(iso_path)}"
+            cmd += ['-i', iso_path]
         # else: script will auto-download Ubuntu ISO from default URL
 
-        cmd += f" -n {shlex.quote(vm_name)}"
-        cmd += f" -s {shlex.quote(disk_size)}"
-        cmd += f" -m {shlex.quote(str(memory))}"
-        cmd += f" -c {shlex.quote(str(cpus))}"
-        cmd += f" --install-ssh-port {install_ssh_port}"
+        cmd += ['-n', vm_name]
+        cmd += ['-s', str(disk_size)]
+        cmd += ['-m', str(memory)]
+        cmd += ['-c', str(cpus)]
+        cmd += ['--install-ssh-port', str(install_ssh_port)]
         # launch-vm.sh --virsh expects the qcow2 image the create script builds for libvirt.
         if disk_format == 'qcow2' or launch_method == 'libvirt':
-            cmd += " --qcow2"
+            cmd += ['--qcow2']
         # Optional proxy pass-through for apt/downloads inside the guest
         if proxy and proxy.strip():
-            cmd += f" --proxy {shlex.quote(proxy.strip())}"
+            cmd += ['--proxy', proxy.strip()]
     elif os_type == 'windows':
-        import shlex
         # Windows script requires ISO path (does not support auto-download)
         if not iso_path or not iso_path.strip():
             return jsonify({'success': False, 'error': 'Windows ISO path is required'}), 400
@@ -1061,13 +1205,12 @@ def create_vm():
             return jsonify({'success': False, 'error': f'ISO file not found: {iso_path}'}), 400
 
         # Use the create-vm-win.sh script instead of inline QEMU commands
-        cmd  = "xhost +local:root > /dev/null 2>&1 || true && "
-        cmd += f"sudo -E DISPLAY=:0 {xauthority_env_arg()}{CREATE_VM_WIN}"
-        cmd += f" -i {shlex.quote(iso_path)}"
-        cmd += f" -n {shlex.quote(vm_name)}"
-        cmd += f" -s {shlex.quote(disk_size)}"
-        cmd += f" -m {shlex.quote(str(memory))}"
-        cmd += f" -c {shlex.quote(str(cpus))}"
+        cmd = ['sudo', '-E', 'DISPLAY=:0'] + xauthority_env_args() + [CREATE_VM_WIN]
+        cmd += ['-i', iso_path]
+        cmd += ['-n', vm_name]
+        cmd += ['-s', str(disk_size)]
+        cmd += ['-m', str(memory)]
+        cmd += ['-c', str(cpus)]
         # create-vm-win.sh always builds qcow2. A --virsh domain boots from
         # virtio-blk, so the image must be installed with the viostor driver.
         if launch_method == 'libvirt':
@@ -1075,16 +1218,17 @@ def create_vm():
                 if not os.path.isfile(virtio_iso):
                     return jsonify({'success': False,
                                     'error': f'virtio-win ISO not found: {virtio_iso}'}), 400
-                cmd += f" --virtio-iso {shlex.quote(virtio_iso)}"
+                cmd += ['--virtio-iso', virtio_iso]
             elif not find_virtio_iso():
                 return jsonify({'success': False,
                                 'error': 'Libvirt Windows VMs need the virtio-win driver ISO. '
                                          'Select it, or place it at one of: '
                                          + ', '.join(VIRTIO_ISO_SEARCH_PATHS)}), 400
             else:
-                cmd += " --virtio"
+                cmd += ['--virtio']
     else:
         return jsonify({'success': False, 'error': 'Invalid OS type'}), 400
+    cmd = x_session_plan(cmd)
 
     def after_create():
         set_vm_launch_method(vm_name, launch_method)
@@ -1139,7 +1283,6 @@ def _set_or_clear(parent, tag, val):
     Clearing has to remove the element. Previously an empty value was skipped,
     so the stale value stayed in the XML while the UI still reported "Saved".
     """
-    import xml.etree.ElementTree as ET
 
     el = parent.find(tag)
     if _is_blank(val):
@@ -1169,7 +1312,7 @@ CPU_LIST_RE = re.compile(r'^[0-9]+(-[0-9]+)?(,[0-9]+(-[0-9]+)?)*$')
 def get_qemu_major_version():
     """Same probe as get_qemu_major_version() in launch-vm.sh; 0 when unknown."""
     try:
-        out = subprocess.run(['qemu-system-x86_64', '--version'],
+        out = subprocess.run([resolve_tool('qemu-system-x86_64'), '--version'],  # nosec B603 - argv list, no shell, inputs validated
                              capture_output=True, text=True, timeout=5).stdout
     except Exception:
         return 0
@@ -1214,7 +1357,6 @@ def _apply_advanced_to_root(root, vm_id, advanced):
     That distinction is what lets the Configure tab's Save reset a field back to
     unset; treating empty as "not supplied" silently kept the old value.
     """
-    import xml.etree.ElementTree as ET
 
     advanced = dict(advanced)
     if 'cpu_assignment' in advanced and 'vcpu_cpus' not in advanced:
@@ -1317,7 +1459,6 @@ def _apply_advanced_to_root(root, vm_id, advanced):
 @app.route('/api/vm/advanced/save', methods=['POST'])
 def save_vm_advanced_config():
     """Persist advanced overrides to the master config XML for a given vm_id."""
-    import xml.etree.ElementTree as ET
 
     data = request.json or {}
     vm_number = data.get('vm_number', 1)
@@ -1337,7 +1478,7 @@ def save_vm_advanced_config():
 
     try:
         ET.register_namespace('', '')
-        tree = ET.parse(config)
+        tree = DefusedET.parse(config)
         root = tree.getroot()
         vm_id = resolve_vm_id(root, vm_number, vm_name)
         _apply_advanced_to_root(root, vm_id, advanced)
@@ -1412,10 +1553,9 @@ def get_busy_vf_addresses():
     """
     busy = set()
     try:
-        result = subprocess.run("ps aux | grep qemu-system-x86_64 | grep -v grep",
-                                shell=True, capture_output=True, text=True, timeout=5)
-        busy.update(re.findall(r'vfio-pci,host=([0-9a-fA-F:.]+)', result.stdout))
-        for blob in re.findall(r'\{[^{}]*"driver":"vfio-pci"[^{}]*\}', result.stdout):
+        stdout = qemu_ps_output()
+        busy.update(re.findall(r'vfio-pci,host=([0-9a-fA-F:.]+)', stdout))
+        for blob in re.findall(r'\{[^{}]*"driver":"vfio-pci"[^{}]*\}', stdout):
             m = re.search(r'"host":"([0-9a-fA-F:.]+)"', blob)
             if m:
                 busy.add(m.group(1))
@@ -1426,17 +1566,19 @@ def get_busy_vf_addresses():
 
 
 def run_virsh(args, timeout=5):
-    """stdout of a read-only `virsh <args>` on qemu:///system, retried via `sudo -n`; None on failure.
+    """stdout of a read-only `virsh <args>` (args: list) on qemu:///system, retried via `sudo -n`; None on failure.
 
     A UI user outside the libvirt group can't reach the system URI, so domains
     launched through sudo would otherwise be invisible.
     """
-    for prefix in (f"virsh --readonly --connect {LIBVIRT_URI}", f"sudo -n {VIRSH}"):
+    for prefix in (['virsh', '--readonly', '--connect', LIBVIRT_URI], ['sudo', '-n'] + VIRSH):
         try:
-            result = subprocess.run(f"{prefix} {args} 2>/dev/null", shell=True,
-                                    stdin=subprocess.DEVNULL, capture_output=True,
+            result = subprocess.run(prefix + list(args),  # nosec B603 - argv list, no shell, inputs validated
+                                    stdin=subprocess.DEVNULL, stdout=subprocess.PIPE,
+                                    stderr=subprocess.DEVNULL,
                                     text=True, timeout=timeout)
         except Exception:
+            log.debug('virsh call failed, trying the next candidate', exc_info=True)
             continue
         if result.returncode == 0:
             return result.stdout
@@ -1447,11 +1589,11 @@ def get_libvirt_hostdev_addresses():
     """PCI hostdev BDFs of running libvirt domains (empty if virsh is unavailable)."""
     addresses = set()
     try:
-        listing = run_virsh("list --name") or ''
+        listing = run_virsh(["list", "--name"]) or ''
         for name in (n.strip() for n in listing.split('\n')):
             if not name:
                 continue
-            xml = run_virsh(f"dumpxml {shlex.quote(name)}") or ''
+            xml = run_virsh(["dumpxml", name]) or ''
             for hostdev in re.findall(r'<hostdev[^>]*type=[\'"]pci[\'"].*?</hostdev>', xml, re.S):
                 m = re.search(r'<source>\s*<address\s+domain=[\'"]0x([0-9a-fA-F]+)[\'"]\s+'
                               r'bus=[\'"]0x([0-9a-fA-F]+)[\'"]\s+slot=[\'"]0x([0-9a-fA-F]+)[\'"]\s+'
@@ -1512,12 +1654,11 @@ def build_single_vm_launch_config(source_config, vm_id, vf_index, advanced=None)
 
     Returns (temp_path, None) or (None, error_message).
     """
-    import xml.etree.ElementTree as ET
     import tempfile
 
     try:
         ET.register_namespace('', '')
-        tree = ET.parse(source_config)
+        tree = DefusedET.parse(source_config)
         root = tree.getroot()
 
         # Overrides match on the original id, so apply them before renumbering.
@@ -1555,10 +1696,9 @@ def build_qemu_launch(config, vm_number, vm_name, advanced=None):
 
     Returns (cmd, vf_address, None) or (None, None, (error_message, status)).
     """
-    import xml.etree.ElementTree as ET
 
     try:
-        vm_id = resolve_vm_id(ET.parse(config).getroot(), vm_number, vm_name)
+        vm_id = resolve_vm_id(DefusedET.parse(config).getroot(), vm_number, vm_name)
     except Exception as e:
         return None, None, (f'Failed to read VM config: {e}', 500)
 
@@ -1571,7 +1711,7 @@ def build_qemu_launch(config, vm_number, vm_name, advanced=None):
         return None, None, (error, 500)
 
     # -d is launch-vm.sh's --vm-id, and the VM now carries vf_index as its id.
-    cmd = f"sudo {LAUNCH_VM_SCRIPT} -n 1 -d {vf_index} -c {config_path}"
+    cmd = ['sudo', LAUNCH_VM_SCRIPT, '-n', '1', '-d', str(vf_index), '-c', config_path]
     return cmd, vf_address, None
 
 
@@ -1634,16 +1774,11 @@ def find_vm_disk(vm_name):
         if not os.path.isdir(vm_dir):
             continue
         try:
-            result = subprocess.run(
-                f"find {shlex.quote(vm_dir)} -maxdepth 2 -type f "
-                f"\\( -name {shlex.quote(vm_name + '.img')} -o -name {shlex.quote(vm_name + '.qcow2')} \\) 2>/dev/null",
-                shell=True, capture_output=True, text=True, timeout=5
-            )
-            for line in result.stdout.split('\n'):
-                if line.strip():
-                    return line.strip()
+            for found in find_files([vm_dir], lambda n: n in (vm_name + '.img', vm_name + '.qcow2')):
+                if found.strip():
+                    return found.strip()
         except Exception:
-            pass
+            log.debug('VM disk search failed', exc_info=True)
     return None
 
 
@@ -1684,12 +1819,11 @@ def resolve_or_register_vm_id(vm_name, disk_path):
 @app.route('/api/vm/config-defaults')
 def get_vm_config_defaults():
     """Read default parameter values from the XML config for a given VM ID"""
-    import xml.etree.ElementTree as ET
     vm_id  = request.args.get('vm_id', '1')
     config = request.args.get('config', CONFIG_XML)
     vm_name = request.args.get('vm_name', '').strip()
     try:
-        tree = ET.parse(config)
+        tree = DefusedET.parse(config)
         root = tree.getroot()
 
         def txt(el): return el.text.strip() if el is not None and el.text else ''
@@ -1747,7 +1881,6 @@ def get_vm_template_defaults():
     disk_path is deliberately never returned here so Reset can't clobber a
     VM's real disk association.
     """
-    import xml.etree.ElementTree as ET
 
     vm_name = request.args.get('vm_name', '').strip()
     os_type = request.args.get('os_type', '').strip().lower()
@@ -1762,7 +1895,7 @@ def get_vm_template_defaults():
         return jsonify({'error': f'Template file not found: {TEMPLATE_CONFIG_XML}'}), 404
 
     try:
-        root = ET.parse(TEMPLATE_CONFIG_XML).getroot()
+        root = DefusedET.parse(TEMPLATE_CONFIG_XML).getroot()
 
         def txt(el):
             return el.text.strip() if el is not None and el.text else ''
@@ -1939,6 +2072,9 @@ def browse_files():
 @app.route('/api/vm/disk-info/<vm_name>')
 def get_vm_disk_info(vm_name):
     """Get disk information for a VM"""
+    # Existing names may contain spaces; only block what could leave the image directories.
+    if not is_valid_existing_vm_name(vm_name) or '/' in vm_name or vm_name in ('.', '..'):
+        return jsonify({'error': 'Invalid VM name'}), 400
     try:
         # Common disk locations
         disk_paths = [
@@ -1959,9 +2095,8 @@ def get_vm_disk_info(vm_name):
 
                 # Try to get actual disk usage with qemu-img
                 try:
-                    result = subprocess.run(
-                        f"qemu-img info {disk_path}",
-                        shell=True,
+                    result = subprocess.run(  # nosec B603 - argv list, no shell, inputs validated
+                        [resolve_tool('qemu-img'), 'info', disk_path],
                         capture_output=True,
                         text=True
                     )
@@ -1976,8 +2111,8 @@ def get_vm_disk_info(vm_name):
                                     'format': disk_format,
                                     'physical_size': f"{size_gb:.2f} GB"
                                 })
-                except:
-                    pass
+                except Exception:
+                    log.debug('Could not inspect VM disk image', exc_info=True)
 
                 return jsonify({
                     'path': disk_path,
@@ -1995,14 +2130,16 @@ def get_vm_disk_info(vm_name):
 def get_vm_details(vm_name):
     """Get detailed information about a VM"""
     vm_type = request.args.get('type', 'libvirt')
+    if not is_valid_existing_vm_name(vm_name):
+        return jsonify({'error': 'Invalid VM name'}), 400
 
     try:
         if vm_type == 'libvirt':
             # Get libvirt domain info
-            result = subprocess.run(
-                f"{VIRSH} dominfo {shlex.quote(vm_name)} 2>/dev/null",
-                shell=True,
-                capture_output=True,
+            result = subprocess.run(  # nosec B603 - argv list, no shell, inputs validated
+                VIRSH + ['dominfo', vm_name],
+                stdout=subprocess.PIPE,
+                stderr=subprocess.DEVNULL,
                 text=True
             )
 
@@ -2041,22 +2178,23 @@ def get_libvirt_status():
     # Ubuntu socket-activates libvirtd/virtqemud, so an idle daemon shows inactive.
     for unit in ('libvirtd', 'libvirtd.socket', 'virtqemud', 'virtqemud.socket'):
         try:
-            if subprocess.run(['systemctl', 'is-active', '--quiet', unit], stdin=subprocess.DEVNULL,
+            if subprocess.run([resolve_tool('systemctl'), 'is-active', '--quiet', unit], stdin=subprocess.DEVNULL,  # nosec B603 - argv list, no shell, inputs validated
                               capture_output=True, timeout=5).returncode == 0:
                 daemon = True
                 break
         except Exception:
+            log.debug('libvirt daemon probe failed', exc_info=True)
             continue
 
     connect = False
     if virsh:
         # The read-only socket needs no polkit auth, so this can't block on a password prompt.
         try:
-            connect = subprocess.run(['virsh', '--readonly', '--connect', LIBVIRT_URI, 'list', '--name'],
+            connect = subprocess.run([resolve_tool('virsh'), '--readonly', '--connect', LIBVIRT_URI, 'list', '--name'],  # nosec B603 - argv list, no shell, inputs validated
                                      stdin=subprocess.DEVNULL, capture_output=True,
                                      timeout=5).returncode == 0
         except Exception:
-            pass
+            log.debug('libvirt connect probe failed', exc_info=True)
 
     status = {
         'virsh': virsh,
@@ -2091,7 +2229,7 @@ def _write_master_config(tree):
     try:
         tree.write(tf, encoding='utf-8', xml_declaration=True)
         tf.close()
-        subprocess.run(['sudo', '-n', 'cp', tf.name, MASTER_CONFIG_XML], check=True,
+        subprocess.run([resolve_tool('sudo'), '-n', 'cp', tf.name, MASTER_CONFIG_XML], check=True,  # nosec B603 - argv list, no shell, inputs validated
                        capture_output=True, timeout=10)
     finally:
         os.unlink(tf.name)
@@ -2152,12 +2290,11 @@ creating_vms = {}
 
 def _set_master_config_launch_method(vm_name, method):
     """Write <launch_method> on vm_name's master-config entry. False if not tracked."""
-    import xml.etree.ElementTree as ET
     if not os.path.exists(MASTER_CONFIG_XML):
         return False
     ET.register_namespace('', '')
-    tree = ET.parse(MASTER_CONFIG_XML,
-                    parser=ET.XMLParser(target=ET.TreeBuilder(insert_comments=True)))
+    tree = DefusedET.parse(MASTER_CONFIG_XML,
+                    parser=DefusedET.XMLParser(target=ET.TreeBuilder(insert_comments=True)))
     for vm_el in tree.getroot().findall('.//virtual_machines/vm'):
         if (vm_el.findtext('name') or '').strip() != vm_name:
             continue
@@ -2204,22 +2341,21 @@ def prepare_launch_config(vm_name, vm_type):
     Returns ({'vf_index', 'vf_address', 'config_path', 'disk'}, None)
     or (None, (error_message, http_status)).
     """
-    import xml.etree.ElementTree as ET
     import tempfile
 
     disk = find_vm_disk(vm_name)
     if not disk and vm_type == 'libvirt':
         # A defined domain's disk may not follow find_vm_disk()'s naming, so read it from the domain XML.
         try:
-            result = subprocess.run(
-                f"{VIRSH} dumpxml {shlex.quote(vm_name)}",
-                shell=True, capture_output=True, text=True, timeout=5)
+            result = subprocess.run(  # nosec B603 - argv list, no shell, inputs validated
+                VIRSH + ['dumpxml', vm_name],
+                capture_output=True, text=True, timeout=5)
             if result.returncode == 0:
                 m = re.search(r"<source file=['\"]([^'\"]+)['\"]", result.stdout)
                 if m:
                     disk = m.group(1)
         except Exception:
-            pass
+            log.debug('Could not read the domain disk path from virsh', exc_info=True)
 
     if not disk:
         return None, (f'No disk image found for "{vm_name}"', 400)
@@ -2238,7 +2374,7 @@ def prepare_launch_config(vm_name, vm_type):
         return None, (vf_err, 409)
 
     try:
-        tree = ET.parse(CONFIG_XML)
+        tree = DefusedET.parse(CONFIG_XML)
         root = tree.getroot()
         vm_el = root.find(f".//vm[@id='{vm_id}']")
         if vm_el is None:
@@ -2287,14 +2423,13 @@ def launch_vm_by_method(vm_name, vm_type, method, virt_manager=False):
         return None, None, error
 
     # --virsh edits /etc/libvirt/qemu.conf and may apt-install deps, so it must run as root too.
-    cmd = "xhost +local:root > /dev/null 2>&1 || true && "
-    cmd += (f"sudo -E DISPLAY=:0 {xauthority_env_arg()}"
-            f"{LAUNCH_VM_SCRIPT} -d {shlex.quote(str(launch['vf_index']))} "
-            f"-c {shlex.quote(launch['config_path'])}")
+    cmd = (['sudo', '-E', 'DISPLAY=:0'] + xauthority_env_args()
+           + [LAUNCH_VM_SCRIPT, '-d', str(launch['vf_index']), '-c', launch['config_path']])
     if method == 'libvirt':
-        cmd += " --virsh"
+        cmd += ['--virsh']
         if virt_manager:
-            cmd += " --virt-manager"
+            cmd += ['--virt-manager']
+    cmd = x_session_plan(cmd)
 
     label = 'libvirt' if method == 'libvirt' else 'QEMU'
     operation_id = run_command_async(
@@ -2310,11 +2445,10 @@ def verify_libvirt_domain_running(vm_name, timeout=15):
 
     launch-vm.sh --virsh exits 0 even when `virsh define`/`virsh start` fails.
     """
-    quoted = shlex.quote(vm_name)
     state = ''
     deadline = time.monotonic() + timeout
     while time.monotonic() < deadline:
-        state = (run_virsh(f"domstate {quoted}") or '').strip()
+        state = (run_virsh(["domstate", vm_name]) or '').strip()
         if state == 'running':
             return None
         time.sleep(1)
@@ -2400,11 +2534,16 @@ def stop_vm():
 
     # Build command based on VM type
     if vm_type == 'libvirt':
+        if not is_valid_existing_vm_name(vm_name):
+            return jsonify({'success': False, 'error': 'Invalid VM name'}), 400
         cmd = libvirt_graceful_stop_cmd(vm_name)
         description = f"Stopping VM (libvirt): {vm_name}"
     elif vm_type == 'qemu' and pid:
-        cmd = f"sudo kill -TERM {pid}"
-        description = f"Stopping VM (QEMU): {vm_name} (PID: {pid})"
+        pid_num = parse_pid(pid)
+        if pid_num is None:
+            return jsonify({'success': False, 'error': 'Invalid PID'}), 400
+        cmd = ['sudo', 'kill', '-TERM', str(pid_num)]
+        description = f"Stopping VM (QEMU): {vm_name} (PID: {pid_num})"
     else:
         return jsonify({'success': False, 'error': 'Unsupported VM type or missing PID'}), 400
 
@@ -2504,15 +2643,12 @@ def qemu_monitor_command(monitor_port, hmp_command, timeout=MONITOR_TIMEOUT):
 def _qemu_monitor_port_from_ps(vm_name):
     """Find vm_name's monitor port on the live qemu-system-x86_64 command line."""
     try:
-        result = subprocess.run(
-            "ps aux | grep qemu-system-x86_64 | grep -v grep",
-            shell=True, capture_output=True, text=True, timeout=5
-        )
+        ps_stdout = qemu_ps_output()
     except Exception as e:
         print(f"Error scanning QEMU processes for monitor port: {e}")
         return None
 
-    for line in result.stdout.split('\n'):
+    for line in ps_stdout.split('\n'):
         if 'qemu-system-x86_64' not in line:
             continue
         name_match = re.search(r'-name\s+(\S+)', line)
@@ -2589,39 +2725,47 @@ def run_monitor_command_async(operation_id, monitor_port, hmp_command, descripti
 
 
 def libvirt_graceful_stop_cmd(vm_name, wait_s=30):
-    """Shell script: guest-agent/ACPI shutdown, then force off if the guest ignores it.
+    """Plan for run_command_async: guest-agent/ACPI shutdown, then force off if the guest ignores it.
 
     A bare `virsh shutdown` only sends an ACPI power-button press, which an
     Ubuntu desktop guest typically answers with an on-screen dialog instead of
     powering off, while virsh still exits 0.
     """
-    q = shlex.quote(vm_name)
-    v = f"sudo {VIRSH}"
-    return (
-        f"echo 'Requesting graceful shutdown (guest agent, then ACPI)...'; "
-        f"{v} shutdown --mode agent,acpi {q} || echo 'Shutdown request failed'; "
-        f"i=0; while [ $i -lt {wait_s} ]; do "
-        f"s=$({v} domstate {q} 2>/dev/null); "
-        f"if [ \"$s\" = 'shut off' ]; then echo 'VM is shut off'; exit 0; fi; "
-        f"i=$((i+1)); sleep 1; done; "
-        f"echo 'Guest did not shut down within {wait_s}s; forcing power off'; "
-        f"{v} destroy {q}"
-    )
+    v = ['sudo'] + VIRSH
+
+    def plan(emit, env):
+        emit('Requesting graceful shutdown (guest agent, then ACPI)...')
+        if stream_command(v + ['shutdown', '--mode', 'agent,acpi', vm_name], emit, env) != 0:
+            emit('Shutdown request failed')
+        for _ in range(wait_s):
+            _, state = run_quiet(v + ['domstate', vm_name], env)
+            if state.rstrip('\n') == 'shut off':
+                emit('VM is shut off')
+                return 0
+            time.sleep(1)
+        emit(f'Guest did not shut down within {wait_s}s; forcing power off')
+        return stream_command(v + ['destroy', vm_name], emit, env)
+
+    return plan
 
 
 def libvirt_reboot_cmd(vm_name):
-    """Shell script: guest-agent reboot, hard reset if the agent isn't reachable.
+    """Plan for run_command_async: guest-agent reboot, hard reset if the agent isn't reachable.
 
     The ACPI fallback inside `virsh reboot` is a power-button press that the
     guest may ignore, so an unreachable agent is treated as a failed graceful reboot.
     """
-    q = shlex.quote(vm_name)
-    v = f"sudo {VIRSH}"
-    return (
-        f"echo 'Requesting reboot via guest agent...'; "
-        f"if {v} reboot --mode agent {q}; then echo 'Reboot requested'; "
-        f"else echo 'Guest agent unavailable; performing hard reset'; {v} reset {q}; fi"
-    )
+    v = ['sudo'] + VIRSH
+
+    def plan(emit, env):
+        emit('Requesting reboot via guest agent...')
+        if stream_command(v + ['reboot', '--mode', 'agent', vm_name], emit, env) == 0:
+            emit('Reboot requested')
+            return 0
+        emit('Guest agent unavailable; performing hard reset')
+        return stream_command(v + ['reset', vm_name], emit, env)
+
+    return plan
 
 
 def dispatch_vm_control(action, virsh_command, hmp_command):
@@ -2638,10 +2782,12 @@ def dispatch_vm_control(action, virsh_command, hmp_command):
         return jsonify({'success': False, 'error': 'VM name required'}), 400
 
     if vm_type == 'libvirt':
+        if not is_valid_existing_vm_name(vm_name):
+            return jsonify({'success': False, 'error': 'Invalid VM name'}), 400
         operation_id = run_command_async(
             get_next_operation_id(),
             (libvirt_reboot_cmd(vm_name) if virsh_command == 'reboot'
-             else f"sudo {VIRSH} {virsh_command} {shlex.quote(vm_name)}"),
+             else ['sudo'] + VIRSH + [virsh_command, vm_name]),
             f"{action} VM (libvirt): {vm_name}"
         )
     elif vm_type == 'qemu':
@@ -2692,11 +2838,11 @@ def hibernate_vm():
     return run_libvirt_action('hibernate', data.get('vm_name'))
 
 
-# action -> (log verb, virsh subcommand template). {name} is shell-quoted.
+# action -> (log verb, virsh argv template). {name} is replaced by the validated VM name.
 LIBVIRT_ACTIONS = {
-    'hibernate': ('Hibernating', 'dompmsuspend {name} disk'),
-    'wakeup':    ('Waking up', 'dompmwakeup {name}'),
-    'reset':     ('Hard resetting', 'reset {name}'),
+    'hibernate': ('Hibernating', ['dompmsuspend', '{name}', 'disk']),
+    'wakeup':    ('Waking up', ['dompmwakeup', '{name}']),
+    'reset':     ('Hard resetting', ['reset', '{name}']),
 }
 
 
@@ -2706,8 +2852,11 @@ def run_libvirt_action(action, vm_name):
     if action not in LIBVIRT_ACTIONS:
         return jsonify({'success': False, 'error': f'Unknown libvirt action: {action}'}), 400
 
+    if not is_valid_existing_vm_name(vm_name):
+        return jsonify({'success': False, 'error': 'Invalid VM name'}), 400
+
     verb, template = LIBVIRT_ACTIONS[action]
-    cmd = f"sudo {VIRSH} {template.format(name=shlex.quote(vm_name))}"
+    cmd = ['sudo'] + VIRSH + [part.format(name=vm_name) for part in template]
     description = f"{verb} VM (libvirt): {vm_name}"
     operation_id = run_command_async(get_next_operation_id(), cmd, description)
     return jsonify({'success': True, 'operation_id': operation_id})
@@ -2724,11 +2873,12 @@ def libvirt_vm_action(action):
 
 @app.route('/api/vm/config/<vm_name>')
 def get_vm_config(vm_name):
+    if not is_valid_existing_vm_name(vm_name):
+        return jsonify({'error': 'Invalid VM name'}), 400
     try:
         # Get domain XML
-        result = subprocess.run(
-            f"{VIRSH} dumpxml {shlex.quote(vm_name)}",
-            shell=True,
+        result = subprocess.run(  # nosec B603 - argv list, no shell, inputs validated
+            VIRSH + ['dumpxml', vm_name],
             capture_output=True,
             text=True
         )
@@ -2736,8 +2886,7 @@ def get_vm_config(vm_name):
         if result.returncode != 0:
             return jsonify({'error': 'Failed to get VM configuration'}), 404
 
-        import xml.etree.ElementTree as ET
-        root = ET.fromstring(result.stdout)
+        root = DefusedET.fromstring(result.stdout)
 
         # Parse basic configuration
         config = {}
@@ -2781,10 +2930,11 @@ def get_vm_config(vm_name):
 @app.route('/api/vm/xml/<vm_name>')
 def get_vm_xml(vm_name):
     """Get VM domain XML"""
+    if not is_valid_existing_vm_name(vm_name):
+        return jsonify({'error': 'Invalid VM name'}), 400
     try:
-        result = subprocess.run(
-            f"{VIRSH} dumpxml {shlex.quote(vm_name)}",
-            shell=True,
+        result = subprocess.run(  # nosec B603 - argv list, no shell, inputs validated
+            VIRSH + ['dumpxml', vm_name],
             capture_output=True,
             text=True
         )
@@ -2806,12 +2956,13 @@ def update_vm_config():
 
     if not vm_name:
         return jsonify({'success': False, 'error': 'VM name required'}), 400
+    if not is_valid_existing_vm_name(vm_name):
+        return jsonify({'success': False, 'error': 'Invalid VM name'}), 400
 
     try:
         # Get current XML
-        result = subprocess.run(
-            f"{VIRSH} dumpxml {shlex.quote(vm_name)}",
-            shell=True,
+        result = subprocess.run(  # nosec B603 - argv list, no shell, inputs validated
+            VIRSH + ['dumpxml', vm_name],
             capture_output=True,
             text=True
         )
@@ -2819,8 +2970,7 @@ def update_vm_config():
         if result.returncode != 0:
             return jsonify({'success': False, 'error': 'Failed to get VM configuration'}), 404
 
-        import xml.etree.ElementTree as ET
-        root = ET.fromstring(result.stdout)
+        root = DefusedET.fromstring(result.stdout)
 
         # Update memory (convert MB to KB)
         if data.get('memory'):
@@ -2855,13 +3005,12 @@ def update_vm_config():
             temp_xml_path = f.name
 
         # Redefining in place keeps NVRAM; `undefine` refuses UEFI domains without --nvram.
-        commands = []
-        commands.append(f"{VIRSH} define {temp_xml_path}")
-        commands.append(f"rm -f {temp_xml_path}")
-
-        cmd = " && ".join(commands)
-
-        result = subprocess.run(cmd, shell=True, capture_output=True, text=True)
+        result = subprocess.run(VIRSH + ['define', temp_xml_path], capture_output=True, text=True)  # nosec B603 - argv list, no shell, inputs validated
+        if result.returncode == 0:
+            try:
+                os.unlink(temp_xml_path)
+            except OSError:
+                pass
 
         if result.returncode == 0:
             return jsonify({'success': True})
@@ -2890,13 +3039,12 @@ def update_vm_xml():
             temp_xml_path = f.name
 
         # Redefining in place keeps NVRAM; `undefine` refuses UEFI domains without --nvram.
-        commands = []
-        commands.append(f"{VIRSH} define {temp_xml_path}")
-        commands.append(f"rm -f {temp_xml_path}")
-
-        cmd = " && ".join(commands)
-
-        result = subprocess.run(cmd, shell=True, capture_output=True, text=True)
+        result = subprocess.run(VIRSH + ['define', temp_xml_path], capture_output=True, text=True)  # nosec B603 - argv list, no shell, inputs validated
+        if result.returncode == 0:
+            try:
+                os.unlink(temp_xml_path)
+            except OSError:
+                pass
 
         if result.returncode == 0:
             return jsonify({'success': True})
@@ -2917,12 +3065,11 @@ def validate_xml():
         return jsonify({'valid': False, 'error': 'XML content required'}), 400
 
     try:
-        import xml.etree.ElementTree as ET
         # Try to parse the XML
-        ET.fromstring(xml)
+        DefusedET.fromstring(xml)
 
         # Additional validation: check for required elements
-        root = ET.fromstring(xml)
+        root = DefusedET.fromstring(xml)
         if root.tag != 'domain':
             return jsonify({'valid': False, 'error': 'Root element must be <domain>'}), 400
 
@@ -3180,6 +3327,100 @@ def config_manager_remove_vm():
     return jsonify({'success': True, 'message': out or f'VM removed from config: {vm_name}'})
 
 
+def delete_vm_plan(vm_name, vm_type, vm_status, domain_xml):
+    """Plan for run_command_async that removes a VM's domain, processes, disks and config entry.
+
+    vm_name must already be validated. Steps that used to be `|| true` in the
+    old shell script ignore failures; `sudo rm` of the domain XML still aborts the run on failure.
+    """
+    disk_roots = ['/data/vm-images', '/home/user']
+    nvram_root = '/var/lib/libvirt/qemu/nvram'
+    # Exact file names this UI and its create scripts produce for the VM.
+    disk_names = (f'{vm_name}.img', f'{vm_name}.qcow2', f'{vm_name}_OVMF.fd',
+                  f'{vm_name}_OVMF_CODE_4M.fd', f'{vm_name}_OVMF_VARS_4M.fd')
+    nvram_names = (f'{vm_name}_VARS.fd',)
+
+    def vm_files():
+        """Regular files with exactly these names that really live under their root."""
+        wanted = [(root, disk_names) for root in disk_roots] + [(nvram_root, nvram_names)]
+        found = []
+        for root, names in wanted:
+            real_root = os.path.realpath(root)
+            for path in find_files([root], lambda n, names=names: n in names):
+                real = os.path.realpath(path)
+                if real.startswith(real_root + os.sep) and os.path.isfile(real) and real not in found:
+                    found.append(real)
+        return found
+
+    def plan(emit, env):
+        if vm_type == 'libvirt':
+            if 'running' in vm_status.lower():
+                emit(f'Stopping VM {vm_name}...')
+                stream_command(VIRSH + ['destroy', vm_name], emit, env, stderr_to_output=False)
+                time.sleep(1)  # Give it a moment to shut down
+
+            # Undefine domain with all associated storage (NVRAM, snapshots, etc.)
+            emit(f'Undefining libvirt domain {vm_name}...')
+            if stream_command(VIRSH + ['undefine', vm_name, '--nvram', '--snapshots-metadata'],
+                              emit, env, stderr_to_output=False) != 0:
+                stream_command(VIRSH + ['undefine', vm_name], emit, env, stderr_to_output=False)
+
+            info_rc, _ = run_quiet(VIRSH + ['dominfo', vm_name], env)
+            emit('WARNING: Failed to undefine domain' if info_rc == 0
+                 else 'Domain undefined successfully')
+
+        elif vm_type in ['qemu', 'disk-image']:
+            emit(f'Stopping QEMU VM {vm_name}...')
+            # Get PID from ps output matching the VM name
+            _, ps_out = run_quiet(['ps', 'aux'], env)
+            ps_lines = ps_out.splitlines()
+            matches = [ln.split()[1] for ln in ps_lines
+                       if 'qemu-system-x86_64' in ln and vm_name in ln and len(ln.split()) > 1]
+            vm_pid = matches[0] if matches and parse_pid(matches[0]) else ''
+            if vm_pid:
+                emit(f'Found QEMU process PID: {vm_pid}')
+                stream_command(['sudo', 'kill', '-TERM', vm_pid], emit, env, stderr_to_output=False)
+                time.sleep(2)
+                stream_command(['sudo', 'kill', '-KILL', vm_pid], emit, env, stderr_to_output=False)
+                emit('QEMU process stopped')
+            else:
+                emit(f'No running QEMU process found for {vm_name}')
+
+        def remove_file(path):
+            if stream_command(['sudo', 'rm', '-f', path], emit, env) == 0:
+                emit(f'Deleted: {path}')
+            else:
+                emit(f'Failed to delete: {path}')
+
+        # Delete the exact per-VM files only; other files that merely start with the name are kept.
+        emit('Searching for VM disk and firmware files...')
+        for path in vm_files():
+            remove_file(path)
+
+        # Verify no processes are still running
+        still_running = run_quiet(['pgrep', '-f', '--', vm_name], env)[0] == 0
+        emit(f'WARNING: Processes still running for {vm_name}' if still_running else 'No processes found')
+
+        # Remove the entry from the master config so it stays in sync with reality
+        if stream_command(['bash', VM_CONFIG_MANAGER, 'remove-vm', vm_name], emit, env) != 0:
+            emit('Note: no master config entry to remove')
+
+        rc = stream_command(['sudo', 'rm', '-f', domain_xml], emit, env)
+        if rc != 0:
+            return rc
+
+        # Final verification
+        emit('=== Deletion Summary ===')
+        emit(f'VM Name: {vm_name}')
+        _, listing = run_quiet(VIRSH + ['list', '--all', '--name'], env)
+        emit('Status: STILL IN LIBVIRT' if vm_name in listing.splitlines() else 'Status: Removed from libvirt')
+        emit('Disk: STILL EXISTS' if vm_files() else 'Disk: Deleted')
+        emit(f'VM {vm_name} deletion completed')
+        return 0
+
+    return plan
+
+
 @app.route('/api/vm/delete', methods=['POST'])
 def delete_vm():
     """Delete a VM (domain and disk image)"""
@@ -3190,81 +3431,21 @@ def delete_vm():
 
     if not vm_name:
         return jsonify({'success': False, 'error': 'VM name required'}), 400
-    # vm_name is interpolated into shell globs, paths and grep patterns below.
-    if not re.fullmatch(r'[A-Za-z0-9_.-]+', vm_name):
+    if not is_deletable_vm_name(vm_name):
         return jsonify({'success': False, 'error': 'Invalid VM name'}), 400
-    qname = shlex.quote(vm_name)
 
-    # Build deletion script
-    # This will:
+    # Deletion plan, run step by step in Python (no shell). It will:
     # 1. Stop VM if running (forcefully)
     # 2. Undefine libvirt domain with NVRAM and snapshots (if libvirt)
     # 3. Find and delete disk images
     # 4. Verify deletion
-
-    commands = []
-
-    # For libvirt VMs - comprehensive cleanup
-    if vm_type == 'libvirt':
-        # Stop VM forcefully if running
-        if 'running' in vm_status.lower():
-            commands.append(f"echo 'Stopping VM {vm_name}...'")
-            commands.append(f"{VIRSH} destroy {qname} 2>/dev/null || true")
-            commands.append(f"sleep 1")  # Give it a moment to shut down
-
-        # Undefine domain with all associated storage (NVRAM, snapshots, etc.)
-        commands.append(f"echo 'Undefining libvirt domain {vm_name}...'")
-        commands.append(f"{VIRSH} undefine {qname} --nvram --snapshots-metadata 2>/dev/null || {VIRSH} undefine {qname} 2>/dev/null || true")
-
-        # Verify undefine succeeded
-        commands.append(f"if {VIRSH} dominfo {qname} &>/dev/null; then echo 'WARNING: Failed to undefine domain'; else echo 'Domain undefined successfully'; fi")
-
-    # For QEMU VMs and disk-image types - stop if running
-    elif vm_type in ['qemu', 'disk-image']:
-        commands.append(f"echo 'Stopping QEMU VM {vm_name}...'")
-        # Get PID from ps output matching the disk image path
-        commands.append(f"VM_PID=$(ps aux | grep '[q]emu-system-x86_64' | grep '{vm_name}' | awk '{{print $2}}' | head -1)")
-        commands.append(f"if [ -n \"$VM_PID\" ]; then echo 'Found QEMU process PID: '$VM_PID; sudo kill -TERM $VM_PID 2>/dev/null || true; sleep 2; sudo kill -KILL $VM_PID 2>/dev/null || true; echo 'QEMU process stopped'; else echo 'No running QEMU process found for {vm_name}'; fi")
-
-    # Find and delete disk images in common locations
-    commands.append(f"echo 'Searching for disk images...'")
-    disk_locations = [
-        f"/data/vm-images/{vm_name}.img",
-        f"/data/vm-images/{vm_name}.qcow2",
-        f"/home/user/{vm_name}.img",
-        f"/home/user/{vm_name}.qcow2"
-    ]
-
-    for disk_path in disk_locations:
-        commands.append(f"if [ -f {disk_path} ]; then sudo rm -f {disk_path} && echo 'Deleted: {disk_path}' || echo 'Failed to delete: {disk_path}'; fi")
-
-    # Also search for any other disk files with this VM name (including NVRAM files)
-    commands.append(f"echo 'Searching for additional VM files...'")
-    commands.append(f"find /data/vm-images /home/user /var/lib/libvirt/qemu/nvram -maxdepth 2 -name '{vm_name}*' -type f 2>/dev/null | while read file; do sudo rm -f \"$file\" && echo \"Deleted: $file\" || echo \"Failed to delete: $file\"; done")
-
-    # Verify no processes are still running
-    commands.append(f"if pgrep -f '{vm_name}' &>/dev/null; then echo 'WARNING: Processes still running for {vm_name}'; else echo 'No processes found'; fi")
-
-    # Remove the entry from the master config so it stays in sync with reality
-    commands.append(f"bash {shlex.quote(VM_CONFIG_MANAGER)} remove-vm {shlex.quote(vm_name)} 2>&1 || echo 'Note: no master config entry to remove'")
     try:
         _save_launch_method(vm_name, None)
     except OSError as e:
         print(f"Could not clear launch method for {vm_name}: {e}")
 
     domain_xml = os.path.join(LIBVIRT_INT_PATH, 'config', 'vm-config', f'libvirt-domain-{vm_name}.xml')
-    commands.append(f"sudo rm -f {shlex.quote(domain_xml)}")
-
-    # Final verification
-    commands.append(f"echo '=== Deletion Summary ==='")
-    commands.append(f"echo 'VM Name: {vm_name}'")
-    commands.append(f"{VIRSH} list --all --name 2>/dev/null | grep -qx {qname} && echo 'Status: STILL IN LIBVIRT' || echo 'Status: Removed from libvirt'")
-    commands.append(f"find /data/vm-images /home/user -maxdepth 2 -name '{vm_name}*' -type f 2>/dev/null | head -1 | grep -q . && echo 'Disk: STILL EXISTS' || echo 'Disk: Deleted'")
-    commands.append(f"echo 'VM {vm_name} deletion completed'")
-
-    # Combine all commands with proper error handling
-    cmd = " && ".join(commands)
-
+    cmd = delete_vm_plan(vm_name, vm_type, vm_status, domain_xml)
     description = f"Deleting VM: {vm_name}"
 
     # Use async operation tracking
@@ -3315,7 +3496,7 @@ def open_terminal():
     for binary, argv in candidates:
         if shutil.which(binary):
             try:
-                subprocess.Popen(
+                subprocess.Popen(  # nosec B603 - argv list, no shell, inputs validated
                     argv,
                     cwd=home,
                     env=env,
@@ -3351,9 +3532,9 @@ def get_displays():
         env = os.environ.copy()
         if 'DISPLAY' not in env:
             env['DISPLAY'] = ':0'
-        xr = subprocess.run(
-            'xrandr --listmonitors 2>/dev/null',
-            shell=True, capture_output=True, text=True, timeout=2, env=env
+        xr = subprocess.run(  # nosec B603 - argv list, no shell, inputs validated
+            [resolve_tool('xrandr'), '--listmonitors'],
+            capture_output=True, text=True, timeout=2, env=env
         )
         for line in xr.stdout.splitlines():
             line = line.strip()
@@ -3371,11 +3552,11 @@ def get_displays():
                         ph = p.split('x')[1].split('+')[0].split('/')[0]
                         res = f"{pw}x{ph}"
                     except Exception:
-                        pass
+                        log.debug('Could not parse display resolution', exc_info=True)
                     break
             monitors.append({'name': display_name, 'resolution': res, 'primary': '*' in line})
     except Exception:
-        pass
+        log.debug('Display probe failed', exc_info=True)
     _displays_cache.update(ts=time.monotonic(), monitors=monitors)
     return jsonify({'monitors': monitors})
 
@@ -3425,7 +3606,6 @@ def get_sriov_scheduling():
 @app.route('/api/sriov/scheduling', methods=['POST'])
 def set_sriov_scheduling():
     """Write PF/VF scheduling values into the selected vGPU profile XML, then re-provision SR-IOV."""
-    import xml.etree.ElementTree as ET
 
     data = request.json or {}
     profile   = data.get('profile', '')
@@ -3437,6 +3617,15 @@ def set_sriov_scheduling():
 
     if not profile or not os.path.exists(profile):
         return jsonify({'success': False, 'error': 'Valid vGPU profile not selected'})
+
+    # Validate everything that reaches the provision command before the profile
+    # XML is written, so a rejected request leaves the persisted profile unchanged.
+    if scheduler and not is_valid_token(scheduler, SCHEDULER_RE):
+        return jsonify({'success': False, 'error': 'Invalid scheduler name'}), 400
+    if ecc_mode and not is_valid_token(ecc_mode, ECC_MODE_RE):
+        return jsonify({'success': False, 'error': 'Invalid ECC mode'}), 400
+    if not is_valid_path_arg(profile):
+        return jsonify({'success': False, 'error': 'Invalid profile path'}), 400
 
     num_vfs, err = validate_num_vfs(num_vfs)
     if err:
@@ -3450,7 +3639,7 @@ def set_sriov_scheduling():
     num_vfs = tier['vf_count']
 
     try:
-        tree = ET.parse(profile)
+        tree = DefusedET.parse(profile)
         root = tree.getroot()
         sched_profiles = root.find('.//vGPUScheduler/Profile')
         if sched_profiles is None:
@@ -3459,6 +3648,8 @@ def set_sriov_scheduling():
         # Default scheduler from XML if none chosen
         if not scheduler:
             scheduler = (root.findtext('.//vGPUScheduler/Default') or '').strip()
+            if scheduler and not is_valid_token(scheduler, SCHEDULER_RE):
+                return jsonify({'success': False, 'error': 'Invalid scheduler name'}), 400
 
         sched_el = sched_profiles.find(scheduler) if scheduler else None
         if sched_el is None:
@@ -3492,11 +3683,11 @@ def set_sriov_scheduling():
         return jsonify({'success': False, 'error': f'Failed to update profile XML: {e}'})
 
     # Re-provision SR-IOV with the updated profile
-    cmd = f"sudo {PROVISION_SCRIPT} -n {int(num_vfs)} -c {shlex.quote(profile)}"
+    cmd = ['sudo', PROVISION_SCRIPT, '-n', str(int(num_vfs)), '-c', profile]
     if scheduler:
-        cmd += f" -s {shlex.quote(scheduler)}"
+        cmd += ['-s', scheduler]
     if ecc_mode:
-        cmd += f" -e {shlex.quote(ecc_mode)}"
+        cmd += ['-e', ecc_mode]
 
     operation_id = run_command_async(
         get_next_operation_id(),
@@ -3516,7 +3707,7 @@ if __name__ == '__main__':
         os.environ['DISPLAY'] = ':0'
 
     # Allow root to access X display for QEMU windows
-    subprocess.run("xhost +local:root > /dev/null 2>&1", shell=True)
+    allow_root_x_access()
 
     print(f"SR-IOV VM Manager GUI starting with DISPLAY={os.environ.get('DISPLAY')}")
     print(f"X authorization: Allowed root access via xhost")

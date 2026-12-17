@@ -73,7 +73,7 @@ initialize_logging() {
             echo "Please ensure sudo access is available" >&2
             exit 1
         fi
-        if ! sudo sh -c ": > '$LOG_FILE'" >/dev/null 2>&1; then
+        if ! sudo truncate -s 0 "$LOG_FILE" >/dev/null 2>&1; then
             echo "✗ Error: Unable to create log file at $LOG_FILE" >&2
             echo "Please ensure sudo access is available" >&2
             exit 1
@@ -107,6 +107,13 @@ OVMF_VARS=""
 VM_USERNAME="user"
 VM_PASSWORD="${VM_PASSWORD:-}"
 INSTALL_SSH_PORT="${INSTALL_SSH_PORT:-3333}"
+# Per-run known_hosts: the guest key is pinned on first connect and verified on later ones.
+SSH_KNOWN_HOSTS="$(mktemp "${TMPDIR:-/tmp}/create-vm-known-hosts.XXXXXX")" || {
+    echo "Error: cannot create a temporary known_hosts file" >&2
+    exit 1
+}
+# Removed only on a real exit; a replacement EXIT trap is installed before main runs.
+trap 'rm -f -- "$SSH_KNOWN_HOSTS"' EXIT
 PROXY_URL=""
 FORCE_INSTALL=false
 REBOOT_VM=false
@@ -321,9 +328,8 @@ get_remote_content_length() {
 # Validate Ubuntu installer ISO by mountability and casper payload presence.
 is_valid_ubuntu_iso() {
     local iso_file="$1"
-    local mount_point="/tmp/verify_ubuntu_iso_$$"
-
-    mkdir -p "$mount_point"
+    local mount_point
+    mount_point=$(mktemp -d /tmp/verify_ubuntu_iso.XXXXXX) || return 1
 
     if ! sudo mount -o loop,ro "$iso_file" "$mount_point" 2>/dev/null; then
         rmdir "$mount_point" 2>/dev/null || true
@@ -654,8 +660,8 @@ wait_for_ssh() {
         if SSHPASS="$VM_PASSWORD" sshpass -e ssh \
             -o PreferredAuthentications=password \
             -o PubkeyAuthentication=no \
-            -o StrictHostKeyChecking=no \
-            -o UserKnownHostsFile=/dev/null \
+            -o StrictHostKeyChecking=accept-new \
+            -o UserKnownHostsFile="$SSH_KNOWN_HOSTS" \
             -o ConnectTimeout=2 \
             -p "${INSTALL_SSH_PORT}" "${VM_USERNAME}@127.0.0.1" "echo SSH_READY" 2>/dev/null | grep -q "SSH_READY"; then
             print_success "SSH is now accessible"
@@ -716,7 +722,7 @@ run_post_boot_provisioning() {
     print_info "  Directory size: $dir_size"
 
     # Copy entire toolkit directory to guest (recursive)
-    if SSHPASS="$VM_PASSWORD" sshpass -e scp -r -o StrictHostKeyChecking=no -o UserKnownHostsFile=/dev/null -P "${INSTALL_SSH_PORT}" "$toolkit_dir" "${VM_USERNAME}@127.0.0.1:/tmp/" 2>/dev/null; then
+    if SSHPASS="$VM_PASSWORD" sshpass -e scp -r -o StrictHostKeyChecking=accept-new -o UserKnownHostsFile="$SSH_KNOWN_HOSTS" -P "${INSTALL_SSH_PORT}" "$toolkit_dir" "${VM_USERNAME}@127.0.0.1:/tmp/" 2>/dev/null; then
         print_success "Toolkit directory copied successfully to /tmp/$toolkit_name"
     else
         print_error "Failed to copy toolkit directory"
@@ -737,8 +743,9 @@ run_post_boot_provisioning() {
     local install_cmd="cd /tmp/$toolkit_name && printf '%s' '$vm_password_b64' | base64 -d | sudo -S -p '' bash installer/install-host.sh $install_mode --automated"
     local display_cmd="cd /tmp/$toolkit_name && sudo bash installer/install-host.sh $install_mode --automated"
     if [[ -n "$PROXY_URL" ]]; then
-        install_cmd="${install_cmd} --proxy $PROXY_URL"
-        display_cmd="${display_cmd} --proxy $PROXY_URL"
+        # %q so the remote shell sees the proxy as one literal word
+        install_cmd="${install_cmd} --proxy $(printf '%q' "$PROXY_URL")"
+        display_cmd="${display_cmd} --proxy $(printf '%q' "$PROXY_URL")"
         print_info "  Proxy: $PROXY_URL"
     fi
     if [[ "$USE_INTERNAL" == true ]]; then
@@ -754,7 +761,7 @@ run_post_boot_provisioning() {
     echo
 
     # Execute setup script via SSH from the toolkit directory
-    if SSHPASS="$VM_PASSWORD" sshpass -e ssh -o StrictHostKeyChecking=no -o UserKnownHostsFile=/dev/null -p "${INSTALL_SSH_PORT}" "${VM_USERNAME}@127.0.0.1" "$install_cmd"; then
+    if SSHPASS="$VM_PASSWORD" sshpass -e ssh -o StrictHostKeyChecking=accept-new -o UserKnownHostsFile="$SSH_KNOWN_HOSTS" -p "${INSTALL_SSH_PORT}" "${VM_USERNAME}@127.0.0.1" "$install_cmd"; then
         echo
         print_success "Setup script executed successfully"
         return 0
@@ -775,7 +782,7 @@ reboot_vm_guest() {
     local reboot_cmd="printf '%s' '$vm_password_b64' | base64 -d | sudo -S -p '' reboot"
     local ssh_output
 
-    ssh_output=$(SSHPASS="$VM_PASSWORD" sshpass -e ssh -o StrictHostKeyChecking=no -o UserKnownHostsFile=/dev/null -o LogLevel=ERROR -p "${INSTALL_SSH_PORT}" "${VM_USERNAME}@127.0.0.1" "$reboot_cmd" 2>&1)
+    ssh_output=$(SSHPASS="$VM_PASSWORD" sshpass -e ssh -o StrictHostKeyChecking=accept-new -o UserKnownHostsFile="$SSH_KNOWN_HOSTS" -o LogLevel=ERROR -p "${INSTALL_SSH_PORT}" "${VM_USERNAME}@127.0.0.1" "$reboot_cmd" 2>&1)
     local ssh_status=$?
 
     if [[ $ssh_status -eq 0 ]]; then
@@ -804,7 +811,7 @@ shutdown_vm_guest() {
     local shutdown_cmd="printf '%s' '$vm_password_b64' | base64 -d | sudo -S -p '' shutdown -h now"
     local ssh_output
 
-    ssh_output=$(SSHPASS="$VM_PASSWORD" sshpass -e ssh -o StrictHostKeyChecking=no -o UserKnownHostsFile=/dev/null -o LogLevel=ERROR -p "${INSTALL_SSH_PORT}" "${VM_USERNAME}@127.0.0.1" "$shutdown_cmd" 2>&1)
+    ssh_output=$(SSHPASS="$VM_PASSWORD" sshpass -e ssh -o StrictHostKeyChecking=accept-new -o UserKnownHostsFile="$SSH_KNOWN_HOSTS" -o LogLevel=ERROR -p "${INSTALL_SSH_PORT}" "${VM_USERNAME}@127.0.0.1" "$shutdown_cmd" 2>&1)
     local ssh_status=$?
 
     if [[ $ssh_status -eq 0 ]]; then
@@ -946,7 +953,7 @@ boot_vm() {
     qemu_cmd+=(
         "-drive" "file=${vm_img},format=${disk_fmt},cache=none,if=virtio"
         "-net" "nic,netdev=net0"
-        "-netdev" "user,id=net0,hostfwd=tcp::${INSTALL_SSH_PORT}-:22"
+        "-netdev" "user,id=net0,hostfwd=tcp:127.0.0.1:${INSTALL_SSH_PORT}-:22"
         "-device" "virtio-vga"
     )
 
@@ -1069,8 +1076,9 @@ extract_kernel_initrd() {
     echo >&2
 
     # Create temporary mount point
-    local temp_mount="/tmp/ubuntu_iso_mount_$$"
-    mkdir -p "$temp_mount" "$output_dir"
+    local temp_mount
+    temp_mount=$(mktemp -d /tmp/ubuntu_iso_mount.XXXXXX) || return 1
+    mkdir -p "$output_dir"
 
     # Mount ISO
     if ! sudo mount -o loop "$iso_file" "$temp_mount" 2>/dev/null; then
@@ -1327,6 +1335,11 @@ parse_arguments() {
                 ;;
             --proxy)
                 PROXY_URL="$2"
+                # Same character set as the UI allow-list: no shell metacharacters, quotes or whitespace
+                if [[ ! "$PROXY_URL" =~ ^[A-Za-z0-9][][A-Za-z0-9._~:/?#@%+=,-]*$ ]]; then
+                    print_error "Invalid --proxy value (shell metacharacters, quotes and whitespace are not allowed)"
+                    exit 1
+                fi
                 shift 2
                 ;;
             --vm-username)
@@ -1589,7 +1602,8 @@ done
 
 # Execute main function with all arguments
 initialize_logging
-trap cleanup_on_exit EXIT INT TERM
+trap 'cleanup_on_exit; rm -f -- "$SSH_KNOWN_HOSTS"' EXIT
+trap cleanup_on_exit INT TERM
 parse_arguments "$@"
 main
 SCRIPT_COMPLETED_SUCCESSFULLY=true

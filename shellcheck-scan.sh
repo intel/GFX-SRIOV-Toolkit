@@ -15,6 +15,8 @@ set -euo pipefail
 # Script directory (should be run from gfx-sriov-toolkit root)
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 TOOLKIT_ROOT="$SCRIPT_DIR"
+# Info/style findings vary across ShellCheck releases, so only warning and above fail.
+SHELLCHECK_SEVERITY="${SHELLCHECK_SEVERITY:-warning}"
 
 # Color codes for output
 readonly RED='\033[0;31m'
@@ -70,7 +72,7 @@ check_script() {
     local shellcheck_output=""
     local exit_code=0
     
-    if shellcheck_output=$(shellcheck "$script_path" 2>&1); then
+    if shellcheck_output=$(shellcheck -S "$SHELLCHECK_SEVERITY" "$script_path" 2>&1); then
         if [[ -n "$shellcheck_output" ]]; then
             # Has warnings but no errors
             log "WARN" "Warnings found:"
@@ -152,6 +154,9 @@ print_summary() {
         printf "  Scan Target    : %s\\n" "$scan_target_rel"
         printf "  Toolkit Root   : %s\\n" "$TOOLKIT_ROOT"
         printf "  Report File    : %s\\n" "$summary_file"
+        printf "  Git Commit     : %s\\n" "$(git -C "$TOOLKIT_ROOT" rev-parse HEAD 2>/dev/null || echo unknown)"
+        printf "  ShellCheck     : %s\\n" "$(shellcheck --version | awk '/^version:/ {print $2}')"
+        printf "  Min Severity   : %s\\n" "$SHELLCHECK_SEVERITY"
         printf "\\n"
         printf "ANALYSIS RESULTS:\\n"
         printf "  Scripts found         : %d\\n" "$SCRIPTS_FOUND"
@@ -207,7 +212,7 @@ print_summary() {
                     printf "\n"
                     printf "FAILED SCRIPT #%d: %s\n" "$((i+1))" "${FAILED_SCRIPTS[i]}"
                     printf "ERROR DETAILS:\n%s\n" "${FAILED_SCRIPTS_ERRORS[i]}"
-                    printf "--------------------------------------------------------------------------------\n"
+                    printf "%s\\n" "--------------------------------------------------------------------------------"
                 } >> "$summary_file"
             done
         fi

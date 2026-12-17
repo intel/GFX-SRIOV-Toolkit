@@ -4,8 +4,8 @@ FROM ubuntu:24.04
 
 ENV DEBIAN_FRONTEND=noninteractive
 ARG USE_APT_PROXY=false
-ARG EDGE_PPA_URL="https://download.01.org/intel-linux-overlay/ubuntu/"
-ARG EDGE_GPG_KEY_FILE="E6FA98203588250569758E97D176E3162086EE4C.gpg"
+ARG EDGE_PPA_URL="https://download.01.org/edge-linux-overlay/ubuntu/"
+ARG EDGE_GPG_KEY_FILE="9C63745D2A211728B8CE98C5F84B1B6A704E41B2.gpg"
 ARG INSTALL_PROFILE="default"
 # x11 (default) or wayland; selects which host-render entrypoint ships in the image.
 ARG DISPLAY_SERVER="x11"
@@ -62,11 +62,11 @@ RUN set -eux; \
     EDGE_SOURCES_FILE="/etc/apt/sources.list.d/edge-ppa.list"; \
     EDGE_PREFS_FILE="/etc/apt/preferences.d/90-intel-graphics-edge"; \
     EDGE_PIN_ORIGIN="download.01.org"; \
-    if wget -q --no-check-certificate "${EDGE_PPA_URL}${EDGE_GPG_KEY_FILE}" -O "$EDGE_GPG_KEY_PATH"; then \
+    if wget -q "${EDGE_PPA_URL}${EDGE_GPG_KEY_FILE}" -O "$EDGE_GPG_KEY_PATH"; then \
       :; \
-    elif wget -q --no-check-certificate "${EDGE_PPA_URL}intel-graphics.gpg" -O "$EDGE_GPG_KEY_PATH"; then \
+    elif wget -q "${EDGE_PPA_URL}intel-graphics.gpg" -O "$EDGE_GPG_KEY_PATH"; then \
       :; \
-    elif wget -q --no-check-certificate "${EDGE_PPA_URL}edge.gpg" -O "$EDGE_GPG_KEY_PATH"; then \
+    elif wget -q "${EDGE_PPA_URL}edge.gpg" -O "$EDGE_GPG_KEY_PATH"; then \
       :; \
     else \
       echo "Failed to fetch Edge GPG key from $EDGE_PPA_URL"; \

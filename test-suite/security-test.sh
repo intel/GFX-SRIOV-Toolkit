@@ -120,12 +120,13 @@ dynamic_check_requires_root() {
         return
     fi
 
-    # Copy to a world-readable/executable location so this tests check_root()'s
+    # Copy to a world-readable location so this tests check_root()'s
     # own logic, not incidental directory permissions on the repo checkout or
     # on LOG_DIR (mktemp -d defaults to 0700, which 'nobody' can't traverse).
+    # It is run with 'bash <file>', so it needs read access but no execute bit.
     local tmp_script
     tmp_script="$(mktemp /tmp/provision-sriov-nonroot-copy.XXXXXX.sh)"
-    cp "$PROVISION_SCRIPT" "$tmp_script" && chmod 755 "$tmp_script"
+    cp "$PROVISION_SCRIPT" "$tmp_script" && chmod 644 "$tmp_script"
 
     local out="${LOG_DIR}/nonroot.out" err="${LOG_DIR}/nonroot.err"
     if runuser -u nobody -- bash "$tmp_script" -n 1 > "$out" 2> "$err"; then
@@ -218,7 +219,7 @@ dynamic_check_invalid_numvfs_no_mutation() {
 # so this should always pass -- it exists as a regression guard against a
 # future change accidentally introducing one.
 dynamic_check_no_argument_injection() {
-    local canary="/tmp/.sriov_security_canary_$$"
+    local canary="${LOG_DIR}/.sriov_security_canary"
     local payloads=(
         "${PCI_DEVICE}; touch ${canary}"
         "${PCI_DEVICE} \$(touch ${canary})"
@@ -242,7 +243,7 @@ dynamic_check_no_argument_injection() {
 # (e.g. //vGPUScheduler/Profile/${scheduler}/...), so this guards against a
 # future change turning that into a real injection vector.
 dynamic_check_no_scheduler_injection() {
-    local canary="/tmp/.sriov_security_canary_$$"
+    local canary="${LOG_DIR}/.sriov_security_canary"
     local payloads=(
         "Balanced'] | //foo | a[b='1"
         "Balanced\`touch ${canary}\`"
@@ -268,7 +269,7 @@ dynamic_check_no_scheduler_injection() {
 # that loop. The profile lookup in parse_config_from_xml string-compares
 # VFCount first, acting as an allowlist gate before the loop is ever reached.
 dynamic_check_no_numvfs_arithmetic_injection() {
-    local canary="/tmp/.sriov_security_canary_$$"
+    local canary="${LOG_DIR}/.sriov_security_canary"
     rm -f "$canary"
     local out="${LOG_DIR}/numvfs-injection.out" err="${LOG_DIR}/numvfs-injection.err"
     run_provision "$out" "$err" -n "1+\$(touch ${canary})" --pci-device "$PCI_DEVICE" || true

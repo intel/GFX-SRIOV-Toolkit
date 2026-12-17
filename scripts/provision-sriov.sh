@@ -575,7 +575,8 @@ enable_pf_auto_provisioning() {
     [ "$GPU_DRIVER" = "i915" ] || return 0
 
     local gt_path=${1:-$GT_PATH}
-    local pf_path="${gt_path}/$(detect_pf_path "$gt_path")"
+    local pf_path
+    pf_path="${gt_path}/$(detect_pf_path "$gt_path")"
     local auto_prov_file="${pf_path}/auto_provisioning"
 
     [ -f "$auto_prov_file" ] || return 0

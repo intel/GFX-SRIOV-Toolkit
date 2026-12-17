@@ -125,13 +125,19 @@ Environment overrides:
 | `IMAGE_TAG` | `ubuntu24-x11` / `ubuntu24-wayland` (matches `-d`) | Tag applied to the built image. |
 | `INSTALL_PROFILE` | `default` | `default` installs the core graphics/media stack only; `full` also installs Weston/GStreamer/FFmpeg/linux-firmware. |
 | `USE_APT_PROXY` | `false` | Write `HTTP_PROXY`/`HTTPS_PROXY` into the image's apt config during build; each `NO_PROXY` entry is set to bypass the proxy (`.example.com` becomes `*.example.com`). |
-| `EDGE_PPA_URL` | `https://download.01.org/intel-linux-overlay/ubuntu/` | Intel Edge graphics overlay repo. |
-| `EDGE_GPG_KEY_FILE` | `E6FA98203588250569758E97D176E3162086EE4C.gpg` | GPG key filename for the Edge repo. |
+| `EDGE_PPA_URL` | `https://download.01.org/edge-linux-overlay/ubuntu/` | Intel Edge graphics overlay repo (noble). |
+| `EDGE_GPG_KEY_FILE` | `9C63745D2A211728B8CE98C5F84B1B6A704E41B2.gpg` | GPG key filename for the Edge repo. |
 | `HTTP_PROXY` / `HTTPS_PROXY` / `NO_PROXY` | Inherited from the calling shell (lowercase variants also honored); empty if unset | Used for both apt and curl/wget during the build. |
 
 If `.internal/host-container.env` exists at the repository root, `build.sh`
 sources it before applying the defaults above, so a site can keep its proxy
 settings out of the shell profile. The file is not part of the release.
+
+The Edge GPG key is downloaded with certificate verification on, using the
+image's `ca-certificates` store. If `EDGE_PPA_URL` points at a host signed by a
+private CA, add that CA to the image trust store (copy it to
+`/usr/local/share/ca-certificates/` and run `update-ca-certificates`) before the
+key download step. Do not turn verification off.
 
 Examples:
 ```bash

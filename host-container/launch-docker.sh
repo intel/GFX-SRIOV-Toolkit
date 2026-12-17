@@ -46,7 +46,8 @@ IMAGE_TAG="${IMAGE_TAG:-ubuntu24-$SESSION_TYPE}"
 
 # Resolves the PCI BDF backing a DRM node, to verify card/render pairing.
 resolve_bdf_for_drm_node() {
-	local sysfs_link="/sys/class/drm/$(basename "$1")/device"
+	local sysfs_link
+	sysfs_link="/sys/class/drm/$(basename "$1")/device"
 	[[ -e "$sysfs_link" ]] || return 1
 	basename "$(readlink -f "$sysfs_link")"
 }
