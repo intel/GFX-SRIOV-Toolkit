@@ -8,8 +8,9 @@ This directory contains the VM lifecycle and SR-IOV provisioning scripts used by
 | --- | --- | --- | --- |
 | 1 | **VM Creation** | Create and prepare guest virtual machine images | `scripts/create-vm-ubuntu.sh`<br>`scripts/create-vm-win.sh` |
 | 2 | **SR-IOV Provisioning** | Configure Virtual Functions (VFs) and GPU resource allocation | `scripts/provision-sriov.sh`<br>`config/vgpu-profile/` |
-| 3 | **VM Launch** | Launch and manage VMs directly via QEMU or as libvirt-managed domains (`--virsh`) | `scripts/launch-vm.sh` |
+| 3 | **VM Launch** | Launch and manage VMs directly via QEMU or as libvirt-managed domains (`--virsh`) | `scripts/launch-vm.sh`<br>`scripts/start-remote.sh` |
 | 4 | **VM Config Manager** | Manage VM entries in any XML config; used by create/delete VM scripts | `scripts/vm-config-manager.sh` |
+| 5 | **Guest Access** | Check guest SSH reachability, push files into guests, run workloads | `scripts/vm-status.sh`<br>`scripts/push-to-vm.sh`<br>`scripts/run-workload.sh` |
 
 ## Prerequisites
 
@@ -40,7 +41,7 @@ Common options:
 - `-m, --memory MB`: Memory in MB (default: `8192`)
 - `-c, --vcpus NUM`: vCPU count (default: `4`)
 - `--vm-username NAME`: Guest username (default: `user`)
-- `--vm-password PASS`: Guest password (default: `user1234`)
+- `--vm-password PASS`: Guest password (required; or set `VM_PASSWORD`)
 - `--vm-image PATH`: Existing image path (required for direct boot or `--force-install`)
 - `--force-install`: Reinstall using provided `--vm-image`
 - `--vm-reboot`: Reboot after automatic setup completes (otherwise guest is shut down)
@@ -164,6 +165,31 @@ Examples:
 ./scripts/launch-vm.sh -c config/vm-config/bmg-idv-config.xml --virsh --define-only
 ```
 
+SPICE debug tracing (direct QEMU launches only; off by default as it skews latency/fps measurements):
+```bash
+sudo SPICE_TRACE=1 ./scripts/launch-vm.sh -c config/vm-config/igpu-spice-config.xml -n 1
+```
+- `SPICE_TRACE=1`: sets `SPICE_DEBUG_LEVEL=5`, `G_MESSAGES_DEBUG=all` and `GST_DEBUG="*:2,spice*:5"`
+- `SPICE_TRACE_DIR`: where GStreamer pipeline dot files are written (default `/tmp/gst-dots-spice`)
+
+SPICE client: `scripts/start-remote.sh`
+
+Starts `remote-viewer` against a VM launched in a SPICE display mode and logs the session with
+timestamps. Run it as the desktop user on the client machine (not with sudo); desktop variables
+(`WAYLAND_DISPLAY`, `DISPLAY`, ...) are borrowed from the systemd user environment when missing,
+for example over ssh. Requires `virt-viewer` (`remote-viewer`) and `moreutils` (`ts`, optional).
+
+```bash
+# Default: spice://localhost:5901, auto-detected backend, GStreamer diagnostics on
+./scripts/start-remote.sh
+
+# Another server, fullscreen, lean profile (no GStreamer debug) for fps/latency measurements
+FULLSCREEN=1 PROFILE=lean ./scripts/start-remote.sh spice://192.168.1.10:5902
+```
+- `SERVER`, `LOG`, `BACKEND` (`auto`/`wayland`/`x11`), `PROFILE` (`diag`/`lean`), `FULLSCREEN`, `STATS`,
+  `GST_DOT_DIR`: see `./scripts/start-remote.sh --help`
+- An existing log file is never overwritten; the first log lines record the settings the run used
+
 VM config details:
 - `config/vm-config/README.md`
 
@@ -225,6 +251,31 @@ Examples:
 CONFIG_FILE=/path/to/custom-config.xml ./scripts/vm-config-manager.sh list-vms
 ```
 
+## 5) Guest Access (post-VM creation)
+
+Scripts: `scripts/vm-status.sh`, `scripts/push-to-vm.sh`, `scripts/run-workload.sh` (shared helpers in `scripts/guest-common.sh`)
+
+Purpose:
+- `vm-status.sh`: lists the VMs of a config with the SSH endpoint used and whether the guest answers
+- `push-to-vm.sh`: copies files into running guests; a Windows guest gets `guest/windows/` in `C:\workloads` by default
+- `run-workload.sh`: runs a workload from `config/workloads/workloads.xml` (video playback, web pages, OS settings, ...) in Windows guests
+
+Common options:
+- `-c, --config FILE`: VM XML config file (required)
+- `-d, --vm-id ID`: Target one VM, or `all` (default)
+- `-u, --username NAME` / `-p, --password PASS`: Guest login (default user `user`; password required via `VM_PASSWORD` env var, preferred over `-p`)
+- `push-to-vm.sh`: `-s, --src PATH`, `-t, --dest DIR`
+- `run-workload.sh`: `-k, --workload ID`, `-w, --workloads FILE`, `-l, --list`
+
+Examples:
+```bash
+./scripts/vm-status.sh -c config/vm-config/igpu-idv-config.xml
+./scripts/push-to-vm.sh -c config/vm-config/igpu-idv-config.xml -d 1
+./scripts/run-workload.sh -c config/vm-config/igpu-idv-config.xml -d 1 -k os-settings-all
+```
+
+Full guide, including the one-time guest SSH setup and the `workloads.xml` schema: `guest/README.md`
+
 ## Typical End-to-End Flow
 
 ```bash
@@ -238,8 +289,12 @@ sudo ./scripts/provision-sriov.sh -n 4
 
 # 3) Launch VM(s) from XML
 ./scripts/launch-vm.sh -c config/vm-config/bmg-idv-config.xml -n 1
+
+# 4) Deploy guest scripts and apply OS settings (Windows guest, SSH enabled)
+./scripts/push-to-vm.sh -c config/vm-config/bmg-idv-config.xml -d 1
+./scripts/run-workload.sh -c config/vm-config/bmg-idv-config.xml -d 1 -k os-settings-all
 ```
 
 ## License
 
-See `../license.md`.
+See `../LICENSE.md`.

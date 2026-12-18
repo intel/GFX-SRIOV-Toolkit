@@ -55,16 +55,18 @@ Supported display tags:
 - `show_fps`
 - `max_outputs`
 - `blob`
-- `render_sync`
-- `hw_cursor`
+- `render_sync` (QEMU 9 and below; ignored on QEMU 10+)
+- `hw_cursor` (QEMU 9 and below; ignored on QEMU 10+)
+- `xres` / `yres`: optional preferred `virtio-vga` resolution in pixels (for example `1920` / `1080`); applied to direct QEMU launches only and only when both are numeric (ignored by `--virsh`)
 - `input`
+- `keep_aspect_ratio` (QEMU 10+; ignored below QEMU 10, default `off`)
 - `spice_port`: SPICE port used by `-spice port=...` (falls back to `5900 + vm_id`)
 
 Boolean tags accept common forms (`on/off`, `true/false`, `yes/no`, `1/0`).
 
 Display mode behavior:
 
-- `idv`: `-display gtk,input=...,gl=on,full-screen=...,show-fps=...,hw-cursor=...`
+- `idv`: `-display gtk,input=...,gl=on,full-screen=...,show-fps=...` plus `hw-cursor=...` (QEMU < 10) or `keep-aspect-ratio=...` (QEMU 10+)
 - `spice`: `-display egl-headless` + `-spice addr=<primary_ip>,port=<spice_port>,disable-ticketing=on`
 - `spice-gtk`: `-display none` + `-spice addr=<primary_ip>,port=<spice_port>,disable-ticketing=on,gl=on,streaming-video=filter,preferred-codec=gstreamer:h264,agent-mouse=on`
 

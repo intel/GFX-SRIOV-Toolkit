@@ -19,25 +19,18 @@ else
     ((ERRORS++))
 fi
 
-# Check pip3
-echo -n "Checking pip3... "
-if command -v pip3 &> /dev/null; then
+# Check Python venv support
+echo -n "Checking Python venv support... "
+if python3 -c "import venv" &> /dev/null; then
     echo "✓ Found"
 else
     echo "✗ Not found"
+    PYTHON_VERSION=$(python3 --version 2>&1 | awk '{print $2}' | cut -d. -f1,2)
+    echo "  → Install: sudo apt install python3-venv python${PYTHON_VERSION}-venv"
     ((ERRORS++))
 fi
 
-# Check Flask
-echo -n "Checking Flask... "
-if python3 -c "import flask" &> /dev/null; then
-    FLASK_VERSION=$(python3 -c "import flask; print(flask.__version__)" 2>&1)
-    echo "✓ Installed (version $FLASK_VERSION)"
-else
-    echo "✗ Not installed"
-    echo "  → Run: pip3 install -r requirements.txt"
-    ((ERRORS++))
-fi
+echo "The start script creates ui/.venv and installs Flask there automatically."
 
 echo ""
 
@@ -110,8 +103,8 @@ else
     echo ""
     echo "Please fix the errors above before running VM Manager."
     echo ""
-    echo "To install missing Python dependencies:"
-    echo "  pip3 install -r requirements.txt"
+    echo "After installing the venv package, start the UI with:"
+    echo "  ./utils/start.sh"
 fi
 
 echo "========================================"

@@ -201,6 +201,8 @@
             <!-- hw_cursor: QEMU 9 and below only; ignored on QEMU 10+ -->
             <hw_cursor>on</hw_cursor>
             <input>on</input>
+            <!-- keep_aspect_ratio: QEMU 10+ only; ignored below QEMU 10 -->
+            <keep_aspect_ratio>off</keep_aspect_ratio>
         </mode>
     </display_configurations>
 </vm_configuration>

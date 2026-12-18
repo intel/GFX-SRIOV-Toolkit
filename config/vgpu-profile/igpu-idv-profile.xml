@@ -1,4 +1,6 @@
 <?xml version="1.0" encoding="UTF-8"?>
+<!-- SPDX-License-Identifier: MIT -->
+<!-- Copyright (c) 2026 Intel Corporation -->
 <!-- Total System Resources for iGPU
     Total GGTT Size: 4G
     Total Doorbell Size: 256
@@ -62,7 +64,7 @@
                 <VFCount>7</VFCount>
                 <Contexts>8064</Contexts>
                 <Doorbells>32</Doorbells>
-                <GGTTSize>268435456</GGTTSize> <!-- 256 MB per VF (128 MB aligned) -->
+                <GGTTSize>335544320</GGTTSize> <!-- 320 MB per VF (64 MB aligned) -->
             </igpu_profile_7>
         </Profile>
     </vGPUResources>
