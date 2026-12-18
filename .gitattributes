@@ -2,6 +2,7 @@
 
 # Binary assets must be excluded from text/eol normalization to avoid corruption
 *.png binary
+*.pdf binary
 
 # Windows batch files need CRLF line endings on the guest
 *.bat text eol=crlf

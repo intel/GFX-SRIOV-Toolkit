@@ -113,4 +113,6 @@ Once a Windows VM is running with SSH enabled, deploy the guest scripts and trig
 - **VM configuration schema**: [config/vm-config/README.md](config/vm-config/README.md)
 - **Libvirt launch path**: [scripts/README.md](scripts/README.md)
 - **Guest setup & workloads**: [guest/README.md](guest/README.md)
+- [SR-IOV Workloads Characterization](https://www.intel.com/content/www/us/en/secure/content-details/861352/content-details.html)
+
 
