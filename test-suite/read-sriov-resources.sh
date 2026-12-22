@@ -6,13 +6,14 @@
 # Intel GPU SR-IOV Resource Reader
 #
 # Description:
-#   Reads and displays SR-IOV resource allocations from debugfs for Intel GPUs.
+#   Reads and displays SR-IOV resource allocations for Intel GPUs from sysfs
+#   (xe <BDF>/iov, i915 prelim_iov) or debugfs (upstream xe kernels).
 #   Shows GGTT, contexts, doorbells, and scheduler parameters for PF and VFs.
 #
 # Usage:
 #   sudo ./read-sriov-resources.sh
 #
-# Version: 2.1
+# Version: 1.5
 ################################################################################
 
 set -e
@@ -41,7 +42,8 @@ PCI_SYSFS=""
 DRI_CARD=""
 GT_PATH=""
 GPU_DRIVER=""  # Detected driver: "xe" or "i915"
-RESOURCE_SUBPATH=""  # Extra subdir for resource files: "" for xe, "gt0" for i915
+XE_IFACE=""  # xe only: "sysfs" (<BDF>/iov, patched kernel) or "debugfs" (upstream kernel)
+RESOURCE_SUBPATH=""  # Extra subdir for resource files: "" for xe debugfs, "gt0" for sysfs
 
 ################################################################################
 # OUTPUT FUNCTIONS
@@ -101,8 +103,12 @@ find_dri_card() {
 detect_gt_path() {
     local dri_card=$1
 
-    if [ "$GPU_DRIVER" = "xe" ]; then
-        # xe: PF/VF paths are under debugfs
+    if [ "$GPU_DRIVER" = "xe" ] && [ "$XE_IFACE" = "sysfs" ]; then
+        # xe (patched kernel): PF/VF paths are under sysfs <BDF>/iov
+        echo "${PCI_SYSFS}/iov"
+        return 0
+    elif [ "$GPU_DRIVER" = "xe" ]; then
+        # xe (upstream kernel): PF/VF paths are under debugfs
         local base_path="${GPU_BASE_PATH}/${dri_card}"
         local gt_variations=("$GT_NAME" "gt0" "gt" "tile0/gt0" "tile0/gt")
 
@@ -177,6 +183,12 @@ detect_gpu_driver() {
         case "$driver_name" in
             xe)
                 GPU_DRIVER="xe"
+                # Patched kernel exposes <BDF>/iov; upstream kernel only has debugfs
+                if [ -d "/sys/bus/pci/devices/${pci_dev}/iov" ]; then
+                    XE_IFACE="sysfs"
+                else
+                    XE_IFACE="debugfs"
+                fi
                 ;;
             i915)
                 GPU_DRIVER="i915"
@@ -221,8 +233,8 @@ detect_intel_gpu() {
     # Detect driver type
     detect_gpu_driver "$PCI_DEVICE"
 
-    # i915 has resource files nested under gt0/ inside each pf/vf dir
-    [ "$GPU_DRIVER" = "i915" ] && RESOURCE_SUBPATH="gt0"
+    # sysfs (i915 prelim_iov, xe iov) nests resource files under gt0/ inside each pf/vf dir
+    [ "$XE_IFACE" = "debugfs" ] || RESOURCE_SUBPATH="gt0"
 
     # Auto-detect GT path
     GT_PATH=$(detect_gt_path "$DRI_CARD")
@@ -245,9 +257,9 @@ check_root() {
     fi
 }
 
-# Check if debugfs is mounted (xe only)
+# Check if debugfs is mounted (xe on upstream kernel only)
 check_debugfs() {
-    [ "$GPU_DRIVER" != "xe" ] && return 0
+    [ "$XE_IFACE" != "debugfs" ] && return 0
     if [ ! -d "/sys/kernel/debug" ]; then
         print_error "debugfs not mounted"
         print_info "Mount it with: sudo mount -t debugfs none /sys/kernel/debug"
@@ -257,10 +269,10 @@ check_debugfs() {
 
 # Validate GPU device and paths
 check_gpu_device() {
-    if [ "$GPU_DRIVER" = "i915" ]; then
+    if [ "$XE_IFACE" != "debugfs" ]; then
         if [ ! -d "${GT_PATH}" ]; then
-            print_error "i915 IOV path not found: ${GT_PATH}"
-            print_info "Ensure i915 driver is loaded with SR-IOV (prelim_iov) support"
+            print_error "${GPU_DRIVER} IOV path not found: ${GT_PATH}"
+            print_info "Ensure ${GPU_DRIVER} driver is loaded with SR-IOV PF support"
             exit 1
         fi
     else
@@ -310,7 +322,7 @@ read_pf_resources() {
 
     # GGTT information
     if [ -f "${pf_dir}/ggtt_available" ]; then
-        # xe: ggtt_available contains total/avail/spare
+        # xe debugfs: ggtt_available contains total/avail/spare
         local ggtt_info
         local ggtt_total
         local ggtt_avail
@@ -334,7 +346,7 @@ read_pf_resources() {
         fi
         echo ""
     else
-        # i915: ggtt_spare is a standalone file
+        # sysfs (i915 prelim_iov, xe iov): ggtt_spare is a standalone file
         local ggtt_spare
         ggtt_spare=$(cat "${pf_dir}/ggtt_spare" 2>/dev/null || true)
         if [ -n "$ggtt_spare" ]; then
@@ -442,7 +454,7 @@ print_header
 echo -e "${GREEN}Device Information:${NC}"
 echo -e "  PCI Device:  ${YELLOW}${PCI_DEVICE}${NC}"
 echo -e "  DRI Card:    ${YELLOW}card${DRI_CARD}${NC}"
-echo -e "  Driver:      ${YELLOW}${GPU_DRIVER}${NC}"
+echo -e "  Driver:      ${YELLOW}${GPU_DRIVER}${XE_IFACE:+ (${XE_IFACE})}${NC}"
 echo -e "  IOV Path:    ${YELLOW}${GT_PATH}${NC}"
 echo ""
 

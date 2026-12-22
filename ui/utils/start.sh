@@ -7,17 +7,51 @@ set -e
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 UI_DIR="$(dirname "$SCRIPT_DIR")"  # Parent directory (ui/)
 cd "$UI_DIR"
+VENV_DIR="$UI_DIR/.venv"
 
-# Check if Python3 is installed
+run_apt() {
+    if [[ "$EUID" -eq 0 ]]; then
+        apt-get "$@"
+    elif command -v sudo &> /dev/null; then
+        sudo apt-get "$@"
+    else
+        echo "Error: sudo is required to install system packages."
+        return 1
+    fi
+}
+
 if ! command -v python3 &> /dev/null; then
-    echo "Error: Python 3 is not installed"
-    exit 1
+    if ! command -v apt-get &> /dev/null; then
+        echo "Error: Python 3 is missing and this system does not provide apt-get."
+        exit 1
+    fi
+    echo "Python 3 is missing; installing it with apt..."
+    run_apt update
+    run_apt install -y python3
 fi
 
-# Check if Flask is installed
-if ! python3 -c "import flask" &> /dev/null; then
-    echo "Flask is not installed. Installing dependencies..."
-    pip3 install -r requirements.txt
+install_venv_support() {
+    echo "Python venv support is missing; installing it with apt..."
+    run_apt update
+    if ! run_apt install -y python3-venv; then
+        PYTHON_VERSION="$(python3 -c 'import sys; print(f"{sys.version_info.major}.{sys.version_info.minor}")')"
+        run_apt install -y "python${PYTHON_VERSION}-venv"
+    fi
+}
+
+# Create an isolated environment; distro Python may reject system-wide pip installs.
+if [[ ! -x "$VENV_DIR/bin/python" ]]; then
+    echo "Creating UI Python environment..."
+    if ! python3 -m venv "$VENV_DIR"; then
+        install_venv_support
+        python3 -m venv "$VENV_DIR"
+    fi
+fi
+
+echo "Installing UI requirements into $VENV_DIR..."
+if ! "$VENV_DIR/bin/python" -m pip install -r requirements.txt; then
+    echo "Error: dependency installation failed in $VENV_DIR."
+    exit 1
 fi
 
 # Create directories if they don't exist
@@ -32,5 +66,5 @@ echo ""
 echo "Press Ctrl+C to stop the server"
 echo ""
 
-# Start the Flask app
-python3 app.py
+# Start the Flask app with the isolated environment.
+exec "$VENV_DIR/bin/python" app.py

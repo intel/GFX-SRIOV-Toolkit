@@ -7,7 +7,7 @@ The toolkit includes automation scripts for configuring SR-IOV virtual functions
 
 ## License
 
-See [license.md](license.md) (MIT).
+See [LICENSE.md](LICENSE.md) (MIT).
 
 ## Supported Platforms
 
@@ -45,8 +45,9 @@ See [license.md](license.md) (MIT).
 | --- | --- | --- |
 | **VM Provisioning** | Create and prepare guest virtual machine images | `scripts/create-vm-ubuntu.sh`<br>`scripts/create-vm-win.sh` |
 | **SR-IOV Configuration** | Configure Virtual Functions (VFs) and GPU resource allocation | `scripts/provision-sriov.sh`<br>`config/vgpu-profile/` |
-| **VM Launch** | Launch and manage VMs directly via QEMU or as libvirt-managed domains (`--virsh`) | `scripts/launch-vm.sh` |
+| **VM Launch** | Launch and manage VMs directly via QEMU or as libvirt-managed domains (`--virsh`) | `scripts/launch-vm.sh`<br>`scripts/start-remote.sh` |
 | **Configuration Files** | Defines VM behavior and SR-IOV profiles | `config/vm-config/`<br>`config/vgpu-profile/` |
+| **Post-VM Setup & Workloads** | Deploy scripts into running guests, apply Windows OS settings, trigger workloads from the host | `scripts/push-to-vm.sh`<br>`scripts/run-workload.sh`<br>`scripts/vm-status.sh`<br>`guest/windows/`<br>`config/workloads/` |
 | **Validation & Debug** | Validate setup and inspect SR-IOV resource allocation | `test-suite/validate-environment.sh`<br>`test-suite/read-sriov-resources.sh` |
 
 
@@ -93,10 +94,25 @@ sudo ./test-suite/read-sriov-resources.sh
 sudo ./test-suite/validate-environment.sh
 ```
 
+> **Graphical interface available:** Use the [Web UI](ui/README.md) to provision SR-IOV, create VMs, and manage their lifecycle instead of the CLI steps above.
+
+### Step 5: Set Up the Guest and Run Workloads (Optional)
+
+Once a Windows VM is running with SSH enabled, deploy the guest scripts and trigger workloads from the host (see [guest/README.md](guest/README.md)):
+
+```bash
+./scripts/vm-status.sh -c config/vm-config/igpu-idv-config.xml
+./scripts/push-to-vm.sh -c config/vm-config/igpu-idv-config.xml -d 1
+./scripts/run-workload.sh -c config/vm-config/igpu-idv-config.xml -d 1 -k os-settings-all
+```
+
 ## Documentation References
 
 - **SR-IOV provisioning & profiles**: [config/vgpu-profile/README.md](config/vgpu-profile/README.md)
 - **VM creation & launch options**: [scripts/README.md](scripts/README.md)
 - **VM configuration schema**: [config/vm-config/README.md](config/vm-config/README.md)
 - **Libvirt launch path**: [scripts/README.md](scripts/README.md)
+- **Guest setup & workloads**: [guest/README.md](guest/README.md)
+- [SR-IOV Workloads Characterization](https://www.intel.com/content/www/us/en/secure/content-details/861352/content-details.html)
+
 

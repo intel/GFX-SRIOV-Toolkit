@@ -1,7 +1,10 @@
 <!DOCTYPE html>
+<!-- SPDX-License-Identifier: MIT -->
+<!-- Copyright (c) 2026 Intel Corporation -->
 <html lang="en">
 <head>
     <meta charset="UTF-8">
+    <meta name="csrf-token" content="{{ csrf_token }}">
     <meta name="viewport" content="width=device-width, initial-scale=1.0">
     <title>VM Manager — Intel GPU SR-IOV</title>
     <style>
@@ -443,6 +446,13 @@
         .input-group { display: flex; gap: 8px; }
         .input-group .form-control { flex: 1; }
         .form-control[readonly] { background: var(--gray-100); color: var(--gray-400); cursor: not-allowed; }
+        #create-vm-modal .form-control:disabled { background: var(--gray-100); color: var(--gray-400); cursor: not-allowed; pointer-events: none; opacity: 1; }
+        .info-tip {
+            display: none; align-items: center; justify-content: center; width: 16px; height: 16px;
+            margin-left: 6px; border-radius: 50%; background: var(--sky-100); color: #1e40af;
+            font-size: 11px; font-weight: 700; font-style: normal; cursor: help; vertical-align: middle;
+        }
+        .info-tip.visible { display: inline-flex; }
 
         /* ALERTS */
         .alert { padding: 10px 14px; border-radius: var(--radius); font-size: 13px; line-height: 1.5; margin-bottom: 16px; }
@@ -517,6 +527,9 @@
         .badge-secondary { background: var(--gray-100); color: var(--gray-600); }
         /* Display mode of a running VM, shown beside the Running badge. */
         .badge-spice     { background: #ede9fe; color: #5b21b6; margin-left: 5px; }
+        .badge-method    { margin-left: 5px; }
+        .badge-method.qemu    { background: #e0f2fe; color: #075985; }
+        .badge-method.libvirt { background: #fef3c7; color: #92400e; }
 
         /* IMPORT LIST */
         .import-item {
@@ -537,11 +550,18 @@
         /* BOTTOM LOG PANEL */
         .log-panel {
             background: #0f172a; border-top: 2px solid var(--sky);
-            flex-shrink: 0; height: 210px;
+            flex-shrink: 0; height: 210px; min-height: 36px;
             display: flex; flex-direction: column;
-            transition: height 0.22s ease; overflow: hidden;
+            transition: height 0.22s ease; overflow: hidden; position: relative;
         }
+        .log-panel.resizing { transition: none; user-select: none; }
         .log-panel.collapsed { height: 36px !important; }
+        .log-resize-handle {
+            position: absolute; top: -4px; left: 0; right: 0; height: 8px;
+            cursor: ns-resize; z-index: 5;
+        }
+        .log-resize-handle:hover, .log-panel.resizing .log-resize-handle { background: rgba(56,189,248,0.35); }
+        .log-panel.collapsed .log-resize-handle { display: none; }
         .log-panel-header {
             height: 36px; background: #0c1525;
             display: flex; align-items: center; padding: 0 14px; gap: 10px;
@@ -585,9 +605,9 @@
         .log-output {
             background: #090e1a; color: #94a3b8;
             font-family: 'IBM Plex Mono','SF Mono','Fira Code','Courier New',monospace;
-            font-size: 11px; padding: 8px 12px; max-height: 160px;
+            font-size: 11px; padding: 8px 12px; min-height: 40px;
             overflow-y: auto; white-space: pre-wrap; word-break: break-all;
-            display: none; line-height: 1.5;
+            display: none; line-height: 1.5; resize: vertical;
         }
         .log-output.expanded { display: block; }
 
@@ -903,6 +923,7 @@
                                     <tr><td>Status</td><td><span id="vm-detail-status-badge">&#8212;</span></td></tr>
                                     <tr><td>VM Name</td><td id="vm-detail-name-field">&#8212;</td></tr>
                                     <tr><td>OS Type</td><td id="vm-detail-type">&#8212;</td></tr>
+                                    <tr><td>Launch Method</td><td id="vm-detail-launch-method">&#8212;</td></tr>
                                     <tr><td>Process / Domain ID</td><td id="vm-detail-pid">&#8212;</td></tr>
                                 </table>
                                 <div class="section-label">Storage</div>
@@ -1020,6 +1041,7 @@
                         <div id="vm-configuration-step" style="display: none;">
                             <div class="alert alert-success">
                                 &#10003; Configuring VM: <strong id="configuring-vm-name">&#8212;</strong>
+                                <span id="configuring-vm-method"></span>
                             </div>
                             <div class="alert alert-info" id="config-locked-banner" style="display:none;">
                                 &#128274; This VM is running. Stop it to change Basic or Advanced settings.
@@ -1132,8 +1154,12 @@
                                                     <input type="number" id="adv-cpu-threads" class="form-control" placeholder="e.g. 2" min="1" max="256">
                                                 </div>
                                                 <div class="form-group">
-                                                    <label class="form-label">CPU Assignment</label>
-                                                    <input type="text" id="adv-cpu-assignment" class="form-control" placeholder="e.g. 0-3 or 0,2,4,6">
+                                                    <label class="form-label">vCPU Pinning (thread_affinity/vcpu_cpus)</label>
+                                                    <input type="text" id="adv-vcpu-cpus" class="form-control" placeholder="e.g. 0-3 or 0-3,8-11">
+                                                </div>
+                                                <div class="form-group">
+                                                    <label class="form-label">Main Thread CPU (thread_affinity/main_thread)</label>
+                                                    <input type="number" id="adv-main-thread" class="form-control" placeholder="e.g. 6" min="0">
                                                 </div>
                                             </div>
                                         </div>
@@ -1141,6 +1167,7 @@
                                         <!-- GPU Config -->
                                         <div id="adv-gpu" class="adv-sub-content">
                                             <div class="section-label">GPU / Display Parameters</div>
+                                            <div class="alert alert-info" id="adv-qemu-version-info" style="margin-bottom:10px;display:none;"></div>
 
                                             <div class="form-grid">
                                                 <div class="form-group">
@@ -1150,18 +1177,25 @@
                                                         <option value="false">False</option>
                                                     </select>
                                                 </div>
-                                                <div class="form-group">
-                                                    <label class="form-label">Render Sync</label>
+                                                <div class="form-group" data-qemu="lt10">
+                                                    <label class="form-label">Render Sync (QEMU &lt; 10)</label>
                                                     <select id="adv-render-sync" class="form-control">
                                                         <option value="true">True</option>
                                                         <option value="false">False</option>
                                                     </select>
                                                 </div>
-                                                <div class="form-group">
-                                                    <label class="form-label">HW Cursor</label>
+                                                <div class="form-group" data-qemu="lt10">
+                                                    <label class="form-label">HW Cursor (QEMU &lt; 10)</label>
                                                     <select id="adv-hw-cursor" class="form-control">
                                                         <option value="on">On</option>
                                                         <option value="off">Off</option>
+                                                    </select>
+                                                </div>
+                                                <div class="form-group" data-qemu="ge10">
+                                                    <label class="form-label">Keep Aspect Ratio (QEMU 10+)</label>
+                                                    <select id="adv-keep-aspect-ratio" class="form-control">
+                                                        <option value="off">Off</option>
+                                                        <option value="on">On</option>
                                                     </select>
                                                 </div>
                                                 <div class="form-group">
@@ -1190,7 +1224,7 @@
                                             <div id="adv-connectors-section" style="display:none;">
                                                 <div style="display:flex;align-items:center;justify-content:space-between;margin-bottom:8px;">
                                                     <div class="section-label" style="margin:0;">Display Connectors</div>
-                                                    <button class="btn btn-secondary" style="font-size:11px;padding:3px 9px;" onclick="refreshConnectorDisplays()" title="Refresh display list">&#8635; Refresh Displays</button>
+                                                    <button class="btn btn-secondary" style="font-size:11px;padding:3px 9px;" onclick="refreshConnectorDisplays(true)" title="Refresh display list">&#8635; Refresh Displays</button>
                                                 </div>
                                                 <div class="alert alert-info" style="margin-bottom:10px;">&#9432; Select the physical connector for each output. Detected displays are shown in the dropdown.</div>
                                                 <div id="adv-connectors-container" class="form-grid"></div>
@@ -1214,7 +1248,7 @@
                                         <!-- USB Passthrough -->
                                         <div id="adv-io" class="adv-sub-content">
                                             <div class="section-label">USB Passthrough</div>
-                                            <div class="alert alert-info" style="margin-bottom:10px;">&#9432; Add one row per USB device. Each device needs a Host Bus and Host Port (from <code>lsusb -t</code>). Devices may share a bus or use different buses.</div>
+                                            <div class="alert alert-info" style="margin-bottom:10px;">&#9432; Add one row per USB device (saved as <code>usb_devices/usb_device</code>). QEMU launches use <strong>Host Bus + Host Port</strong> (from <code>lsusb -t</code>); Libvirt launches use <strong>Host Bus + Host Device</strong> (the Device number from <code>lsusb</code>).</div>
                                             <div class="form-grid">
                                                 <div class="form-group">
                                                     <label class="form-label">Input (USB Tablet)</label>
@@ -1282,6 +1316,7 @@
 
     <!-- BOTTOM LOG PANEL -->
     <div class="log-panel" id="log-panel">
+        <div class="log-resize-handle" id="log-resize-handle" title="Drag to resize"></div>
         <div class="log-panel-header">
             <span class="log-panel-title">&#128203; Operations Log</span>
             <span class="log-badge" id="log-badge">0</span>
@@ -1370,9 +1405,9 @@
                 <div style="display:flex;justify-content:flex-end;margin-bottom:14px;">
                     <button class="btn btn-secondary" onclick="fetchSchedulingDefaults()">&#8635; Fetch Current Values</button>
                 </div>
-                <div style="display:grid;grid-template-columns:1fr 1fr;gap:18px;margin-bottom:16px;">
-                    <div>
-                        <div class="sysinfo-section-title">PF &mdash; Physical Function</div>
+                <div style="margin-bottom:16px;">
+                    <div class="sysinfo-section-title">PF &mdash; Physical Function</div>
+                    <div class="form-grid">
                         <div class="form-group">
                             <label class="form-label">Exec Quantum (ms)</label>
                             <input type="number" id="sched-pf-exec-quantum" class="form-control" placeholder="e.g. 1" min="0">
@@ -1382,8 +1417,10 @@
                             <input type="number" id="sched-pf-preempt-timeout" class="form-control" placeholder="e.g. 128000" min="0">
                         </div>
                     </div>
-                    <div>
-                        <div class="sysinfo-section-title">VF &mdash; Virtual Functions (all)</div>
+                </div>
+                <div style="margin-bottom:16px;">
+                    <div class="sysinfo-section-title">VF &mdash; Virtual Functions (all)</div>
+                    <div class="form-grid">
                         <div class="form-group">
                             <label class="form-label">Exec Quantum (ms)</label>
                             <input type="number" id="sched-vf-exec-quantum" class="form-control" placeholder="e.g. 2" min="0">
@@ -1415,7 +1452,26 @@
                 <button class="btn btn-primary" style="margin-top:10px;"
                         onclick="closeCreateVMModal(); toggleSRIOVConfig();">Provision SR-IOV</button>
             </div>
-            <div id="create-step-1" class="modal-step active">
+            <div id="create-step-0" class="modal-step active">
+                <p style="font-size:13px;color:var(--gray-600);margin-bottom:18px;">
+                    Select how the new virtual machine will be created and launched:
+                </p>
+                <div class="os-grid">
+                    <div class="os-card" onclick="selectLaunchMethod('qemu')">
+                        <span class="os-card-icon">&#9881;</span>
+                        <div class="os-card-title">QEMU (direct)</div>
+                        <div class="os-card-desc">Runs qemu-system-x86_64 directly. The VM lives as long as its QEMU process.</div>
+                    </div>
+                    <div class="os-card" onclick="selectLaunchMethod('libvirt')">
+                        <span class="os-card-icon">&#128230;</span>
+                        <div class="os-card-title">Libvirt (virsh)</div>
+                        <div class="os-card-desc">Defines a persistent libvirt domain (qcow2 disk, per-VM NVRAM) managed through virsh.</div>
+                    </div>
+                </div>
+                <div id="create-libvirt-status" class="alert alert-warning" style="display:none;margin-top:12px;"></div>
+            </div>
+
+            <div id="create-step-1" class="modal-step">
                 <p style="font-size:13px;color:var(--gray-600);margin-bottom:18px;">
                     Select the operating system for your new virtual machine:
                 </p>
@@ -1437,6 +1493,7 @@
                 <div class="step-header">
                     <button class="step-back" onclick="backToOSSelect()">&#8592; Back</button>
                     <span class="os-badge">&#128039; Ubuntu VM</span>
+                    <span class="os-badge launch-method-badge"></span>
                 </div>
                 <div class="alert alert-info">&#9432; ISO Path is <strong>optional</strong> - Ubuntu 24.04 LTS will be auto-downloaded if not provided.</div>
                 <div class="form-group">
@@ -1465,7 +1522,7 @@
                     </div>
                 </div>
                 <div class="form-group">
-                    <label class="form-label">Disk Format</label>
+                    <label class="form-label">Disk Format<i class="info-tip" data-disk-format-info tabindex="0" onclick="showDiskFormatInfo()" title="Libvirt (virsh) only supports qcow2">i</i></label>
                     <select id="ubuntu-disk-format" class="form-control">
                         <option value="raw">img (raw)</option>
                         <option value="qcow2">qcow2</option>
@@ -1491,6 +1548,7 @@
                 <div class="step-header">
                     <button class="step-back" onclick="backToOSSelect()">&#8592; Back</button>
                     <span class="os-badge">&#129695; Windows VM</span>
+                    <span class="os-badge launch-method-badge"></span>
                 </div>
                 <div class="alert alert-warning">&#9888; Requires a Windows ISO file. Specify the full path to the image.</div>
                 <div class="form-group">
@@ -1519,11 +1577,20 @@
                     </div>
                 </div>
                 <div class="form-group">
-                    <label class="form-label">Disk Format</label>
+                    <label class="form-label">Disk Format<i class="info-tip" data-disk-format-info tabindex="0" onclick="showDiskFormatInfo()" title="Libvirt (virsh) only supports qcow2">i</i></label>
                     <select id="windows-disk-format" class="form-control">
                         <option value="raw">img (raw)</option>
                         <option value="qcow2">qcow2</option>
                     </select>
+                </div>
+                <div id="windows-virtio-group" class="form-group" style="display:none;">
+                    <div class="alert alert-warning">&#9888; Libvirt boots Windows from a virtio disk. In Windows Setup no disk is listed
+                        until you click <strong>Load driver</strong> and pick <code>viostor\w11\amd64</code> on the virtio-win CD.</div>
+                    <label class="form-label">virtio-win Driver ISO (optional if auto-detected)</label>
+                    <div class="input-group">
+                        <input type="text" id="windows-virtio-iso" class="form-control" placeholder="/data/vm-images/virtio-win.iso">
+                        <button class="btn btn-secondary" onclick="browseFile('windows-virtio-iso')">&#128193;</button>
+                    </div>
                 </div>
                 <div class="form-footer">
                     <button class="btn btn-secondary" onclick="closeCreateVMModal()">Cancel</button>
@@ -1631,8 +1698,45 @@
     </div>
 </div>
 
+<!-- Shown when SR-IOV Reset is attempted while VMs still hold a VF. -->
+<div id="sriov-reset-blocked-modal" class="modal-overlay" style="z-index:1100;"
+     onclick="if(event.target===this)closeSRIOVResetBlockedModal()">
+    <div class="modal" style="max-width:460px;">
+        <div class="modal-header">
+            <h2>&#9888; Running VMs Found</h2>
+            <button class="modal-close" onclick="closeSRIOVResetBlockedModal()">&#215;</button>
+        </div>
+        <div class="modal-body">
+            <p style="font-size:13px;color:var(--gray-600);line-height:1.6;margin-bottom:10px;">
+                Resetting SR-IOV removes every Virtual Function, which would pull the GPU out from under
+                these VMs. <strong>Shut them down</strong>, then try the reset again.
+            </p>
+            <ul id="sriov-reset-blocked-list" style="font-size:13px;margin:0 0 14px 18px;line-height:1.7;"></ul>
+            <div style="margin-top:18px;display:flex;justify-content:flex-end;">
+                <button class="btn btn-primary" onclick="closeSRIOVResetBlockedModal()">OK</button>
+            </div>
+        </div>
+    </div>
+</div>
+
 <script>
     'use strict';
+
+    // Send the per-process CSRF token on every state-changing request.
+    (function () {
+        const token = document.querySelector('meta[name="csrf-token"]').content;
+        const nativeFetch = window.fetch.bind(window);
+        window.fetch = function (input, init) {
+            init = init || {};
+            const method = (init.method || (input instanceof Request ? input.method : 'GET')).toUpperCase();
+            if (method !== 'GET' && method !== 'HEAD') {
+                const headers = new Headers(init.headers || (input instanceof Request ? input.headers : undefined));
+                headers.set('X-CSRF-Token', token);
+                init = Object.assign({}, init, { headers: headers });
+            }
+            return nativeFetch(input, init);
+        };
+    })();
 
     let statusInterval;
     let selectedVMName = null;
@@ -1672,6 +1776,8 @@
         setInterval(fetchSystemInfo, 60000);
         // Fetch grub max_vfs for sidebar
         fetchGrubMaxVfs();
+        // Warm the display list so Configure -> Advanced doesn't wait on a rescan
+        refreshConnectorDisplays();
         // Restore any operations that ran before this page load
         restoreOperationsLog();
     });
@@ -1885,23 +1991,78 @@
 
     // Create VM entry point. Every "Create VM" affordance goes through here so
     // the SR-IOV requirement is raised on click, before the user fills in a
-    // whole wizard they cannot submit. `osType` optionally jumps straight to
-    // that OS's step 2.
+    // whole wizard they cannot submit. The launch method is always picked
+    // first; `osType` then skips the OS selection step.
+    let createLaunchMethod = 'qemu';
+    let pendingCreateOS    = null;
+
     async function startCreateVMFlow(osType) {
         if (!await ensureSRIOVProvisioned('creating a VM')) return;
+        pendingCreateOS = osType || null;
         openCreateVMModal();
-        if (osType) selectOSType(osType);
+    }
+
+    function showCreateStep(id) {
+        document.querySelectorAll('#create-vm-modal .modal-step').forEach(s => s.classList.remove('active'));
+        document.getElementById(id).classList.add('active');
     }
 
     // Create VM Modal
     function openCreateVMModal() {
-        document.getElementById('create-step-1').classList.add('active');
-        document.getElementById('create-step-2-ubuntu').classList.remove('active');
-        document.getElementById('create-step-2-windows').classList.remove('active');
+        showCreateStep('create-step-0');
+        document.getElementById('create-libvirt-status').style.display = 'none';
         document.getElementById('create-vm-modal-title').textContent = 'Create Virtual Machine';
         document.getElementById('create-vm-modal').classList.add('active');
         // Flag the SR-IOV requirement up front rather than at submit time.
         refreshCreateVMSriovWarning();
+    }
+
+    async function selectLaunchMethod(method) {
+        const status = document.getElementById('create-libvirt-status');
+        status.style.display = 'none';
+        if (method === 'libvirt') {
+            let d;
+            // One retry: a dropped connection (e.g. the Flask debug reloader restarting) is transient.
+            for (let attempt = 0; attempt < 2 && !d; attempt++) {
+                try { d = await (await fetch('/api/libvirt/check', { cache: 'no-store' })).json(); }
+                catch (e) {
+                    if (attempt === 1) d = { ready: false, error: 'Could not reach the UI backend to check libvirt ('
+                        + e.message + '). Make sure app.py is still running, then try again.' };
+                }
+            }
+            if (!d.ready) {
+                status.textContent = '\u26A0 ' + d.error;
+                status.style.display = 'block';
+                return;
+            }
+            (d.warnings || []).forEach(w => showToast('Libvirt', w, 'warning'));
+            if (d.virtio_iso) {
+                document.getElementById('windows-virtio-iso').placeholder = d.virtio_iso + ' (auto-detected)';
+            }
+        }
+        createLaunchMethod = method;
+        if (pendingCreateOS) {
+            selectOSType(pendingCreateOS);
+        } else {
+            showCreateStep('create-step-1');
+            document.getElementById('create-vm-modal-title').textContent = 'Create Virtual Machine';
+        }
+    }
+
+    function applyLaunchMethodToForms() {
+        const libvirt = createLaunchMethod === 'libvirt';
+        document.querySelectorAll('#create-vm-modal .launch-method-badge').forEach(b => {
+            b.textContent = libvirt ? 'Libvirt (virsh)' : 'QEMU (direct)';
+        });
+        // launch-vm.sh --virsh expects a qcow2 image.
+        ['ubuntu', 'windows'].forEach(os => {
+            const sel = document.getElementById(os + '-disk-format');
+            if (libvirt) sel.value = 'qcow2';
+            sel.disabled = libvirt;
+        });
+        document.querySelectorAll('#create-vm-modal [data-disk-format-info]')
+            .forEach(i => i.classList.toggle('visible', libvirt));
+        document.getElementById('windows-virtio-group').style.display = libvirt ? 'block' : 'none';
     }
 
     // Show/hide the "SR-IOV not provisioned" banner in the Create VM modal and
@@ -1921,16 +2082,15 @@
     }
     function closeCreateVMModal() { document.getElementById('create-vm-modal').classList.remove('active'); }
     function selectOSType(type) {
-        document.getElementById('create-step-1').classList.remove('active');
-        document.getElementById('create-step-2-ubuntu').classList.remove('active');
-        document.getElementById('create-step-2-windows').classList.remove('active');
-        document.getElementById('create-step-2-' + type).classList.add('active');
+        showCreateStep('create-step-2-' + type);
+        applyLaunchMethodToForms();
         document.getElementById('create-vm-modal-title').textContent =
             type === 'ubuntu' ? 'Configure Ubuntu VM' : 'Configure Windows VM';
     }
     function backToOSSelect() {
-        // Close the popup and return to the main Create VM page (Ubuntu/Windows options)
-        closeCreateVMModal();
+        pendingCreateOS = null;
+        showCreateStep('create-step-0');
+        document.getElementById('create-vm-modal-title').textContent = 'Create Virtual Machine';
     }
 
     // SR-IOV Modal
@@ -2184,7 +2344,11 @@
         // the resolved tier so the user can see what will be provisioned -- on
         // BMG, 24 resolves to Bmg_24, which is 1 VF with 20 GiB of memory.
         const profile = getSelectedProfile();
-        const tiers   = (profile && profile.tiers) || [];
+        if (!profile) {
+            showHint('');
+            return true;
+        }
+        const tiers   = profile.tiers || [];
         if (tiers.length) {
             const tier = resolveProfileTier(profile, n);
             if (!tier) {
@@ -2288,6 +2452,39 @@
         logCount = 0;
         document.getElementById('log-badge').textContent = '0';
     }
+
+    // Drag the top edge of the log panel to resize it; the height is remembered.
+    (function initLogPanelResize() {
+        const panel  = document.getElementById('log-panel');
+        const handle = document.getElementById('log-resize-handle');
+        if (!panel || !handle) return;
+        const MIN_H = 60;
+        const maxH = () => Math.max(MIN_H, window.innerHeight - 40);
+        const saved = parseInt(localStorage.getItem('log-panel-height'));
+        if (saved) panel.style.height = Math.min(Math.max(saved, MIN_H), maxH()) + 'px';
+
+        handle.addEventListener('mousedown', e => {
+            e.preventDefault();
+            const startY = e.clientY, startH = panel.offsetHeight;
+            panel.classList.add('resizing');
+            const onMove = ev => {
+                const h = Math.min(Math.max(startH + (startY - ev.clientY), MIN_H), maxH());
+                panel.style.height = h + 'px';
+            };
+            const onUp = () => {
+                panel.classList.remove('resizing');
+                document.removeEventListener('mousemove', onMove);
+                document.removeEventListener('mouseup', onUp);
+                localStorage.setItem('log-panel-height', panel.offsetHeight);
+            };
+            document.addEventListener('mousemove', onMove);
+            document.addEventListener('mouseup', onUp);
+        });
+        handle.addEventListener('dblclick', () => {
+            panel.style.height = (panel.offsetHeight < maxH() - 10 ? maxH() : 210) + 'px';
+            localStorage.setItem('log-panel-height', panel.offsetHeight);
+        });
+    })();
 
     // System Info
     async function fetchSystemInfo() {
@@ -2449,6 +2646,24 @@
     }
 
     // VM List
+    // A live QEMU process / libvirt domain reports how it is really running;
+    // otherwise show the VM's fixed launch method (the one it was created with).
+    function launchMethodOf(vm) {
+        const live = ['running', 'paused', 'pmsuspended', 'in shutdown'].includes(vm.status);
+        if (live && !vm.installing && (vm.type === 'libvirt' || vm.type === 'qemu')) return vm.type;
+        return vm.launch_method === 'libvirt' ? 'libvirt' : 'qemu';
+    }
+    function launchMethodLabel(vm) {
+        return launchMethodOf(vm) === 'libvirt' ? 'Libvirt' : 'QEMU';
+    }
+    function launchMethodBadgeHTML(vm) {
+        const m = launchMethodOf(vm);
+        return '<span class="badge badge-method ' + m + '" title="Launch method">' + launchMethodLabel(vm) + '</span>';
+    }
+    function vmSubtitle(vm) {
+        return launchMethodLabel(vm) + (vm.type === 'disk-image' ? ' · Disk image' : '') + ' · ' + statusSummary(vm);
+    }
+
     function updateVMList(vms) {
         vmsCache = {};
         vms.forEach(v => { vmsCache[v.name] = v; });
@@ -2472,7 +2687,7 @@
             vms.forEach(vm => {
                 const option = document.createElement('option');
                 option.value = vm.name;
-                option.textContent = vm.name + ' (' + vm.type.toUpperCase() + ') - ' + vm.status;
+                option.textContent = vm.name + ' (' + launchMethodLabel(vm) + ') - ' + vm.status;
                 configSelect.appendChild(option);
             });
             // Restore selection if it still exists
@@ -2487,8 +2702,8 @@
             const osClass   = isUbuntu ? 'ubuntu' : isWindows ? 'windows' : 'other';
             const osIcon    = isUbuntu ? '🐧' : isWindows ? '🫟' : '💻';
             const sel       = vm.name === selectedVMName ? 'selected' : '';
-            const safe      = vm.name.replace(/"/g, '&quot;');
-            return '<div class="vm-list-item ' + sel + '" data-vm-name="' + safe + '"><div class="vm-os-icon ' + osClass + '">' + osIcon + '</div><div class="vm-item-info"><div class="vm-item-name">' + vm.name + '</div><div class="vm-item-meta"><span class="vm-status-dot ' + (isRunning ? 'running' : 'stopped') + '"></span><span class="vm-item-type">' + statusSummary(vm) + '</span></div></div></div>';
+            const safe      = escapeHTML(vm.name);
+            return '<div class="vm-list-item ' + sel + '" data-vm-name="' + safe + '"><div class="vm-os-icon ' + osClass + '">' + osIcon + '</div><div class="vm-item-info"><div class="vm-item-name">' + safe + '</div><div class="vm-item-meta"><span class="vm-status-dot ' + (isRunning ? 'running' : 'stopped') + '"></span><span class="vm-item-type">' + statusSummary(vm) + ' · ' + launchMethodLabel(vm) + '</span></div></div></div>';
         }).join('');
         list.querySelectorAll('.vm-list-item').forEach(el => {
             el.addEventListener('click', function () {
@@ -2516,18 +2731,21 @@
 
     // "Running · SPICE" — for the sidebar row and the details subtitle.
     function statusSummary(vm) {
-        const base = vm.status === 'running' ? 'Running'
-                   : vm.status === 'paused'  ? 'Paused'
+        const base = vm.installing               ? 'Installing'
+                   : vm.status === 'running'     ? 'Running'
+                   : vm.status === 'paused'      ? 'Paused'
+                   : vm.status === 'pmsuspended' ? 'Suspended'
                    : (vm.status || 'Stopped');
         const mode = displayModeLabel(vm);
         return mode ? base + ' · ' + mode : base;
     }
 
-    // Status pill, plus a separate SPICE pill beside it when applicable.
+    // Status pill, plus launch-method and SPICE pills beside it.
     function statusBadgeHTML(vm) {
         let html = vm.status === 'running'
             ? '<span class="badge badge-success">● Running</span>'
             : '<span class="badge badge-secondary">⚫ ' + (vm.status || 'stopped') + '</span>';
+        html += launchMethodBadgeHTML(vm);
         const mode = displayModeLabel(vm);
         if (mode) {
             const port = vm.spice_port ? ' :' + vm.spice_port : '';
@@ -2550,7 +2768,9 @@
         const badge = document.getElementById('vm-detail-status-badge');
         if (badge) badge.innerHTML = statusBadgeHTML(fresh);
         const subtitle = document.getElementById('vm-detail-subtitle');
-        if (subtitle) subtitle.textContent = fresh.type.toUpperCase() + ' · ' + statusSummary(fresh);
+        if (subtitle) subtitle.textContent = vmSubtitle(fresh);
+        const methodEl = document.getElementById('vm-detail-launch-method');
+        if (methodEl) methodEl.innerHTML = launchMethodBadgeHTML(fresh);
         const pidEl = document.getElementById('vm-detail-pid');
         if (pidEl) pidEl.textContent = fresh.pid || (fresh.id && fresh.id !== '-' ? 'Domain ID: ' + fresh.id : '—');
         updateVMActionTags(fresh);
@@ -2579,7 +2799,8 @@
         // vm.type (the launch mechanism: qemu/libvirt/disk-image) — leave it blank when unknown.
         document.getElementById('vm-detail-type').textContent       = vm.os_type ? vm.os_type.toUpperCase() : '—';
         document.getElementById('vm-detail-pid').textContent        = vm.pid || (vm.id && vm.id !== '-' ? 'Domain ID: ' + vm.id : '—');
-        document.getElementById('vm-detail-subtitle').textContent   = vm.type.toUpperCase() + ' · ' + statusSummary(vm);
+        document.getElementById('vm-detail-subtitle').textContent   = vmSubtitle(vm);
+        document.getElementById('vm-detail-launch-method').innerHTML = launchMethodBadgeHTML(vm);
         document.getElementById('vm-detail-status-badge').innerHTML = statusBadgeHTML(vm);
 
         // Show configure button for all VM types (redirects to the Configure VM page)
@@ -2661,10 +2882,13 @@
         if (!selectedVM) return;
         if (!await ensureSRIOVProvisioned()) return;
         try {
-            const d = await postJSON('/api/vm/start', { vm_name: selectedVM.name, vm_type: selectedVM.type });
+            const d = await postJSON('/api/vm/start', {
+                vm_name: selectedVM.name, vm_type: selectedVM.type,
+                launch_method: selectedVM.launch_method });
             if (d.success) {
                 monitorOperation(d.operation_id);
-                showToast('Starting', 'Starting ' + selectedVM.name + '…', 'info', d.operation_id);
+                const via = d.launch_method === 'libvirt' ? 'Libvirt' : 'QEMU';
+                showToast('Starting', 'Starting ' + selectedVM.name + ' via ' + via + '…', 'info', d.operation_id);
                 setTimeout(refreshStatus, 3000);
             } else showToast('Failed', d.error || 'Failed to start VM', 'error');
         } catch (e) { showToast('Error', e.message, 'error'); }
@@ -2682,7 +2906,6 @@
     async function deleteSelectedVM() {
         if (!selectedVM) return;
         if (!confirm('⚠️ Delete "' + selectedVM.name + '" including its disk image?\nThis cannot be undone.')) return;
-        if (!confirm('Final confirmation: permanently delete "' + selectedVM.name + '"?')) return;
         try {
             const d = await postJSON('/api/vm/delete', { vm_name: selectedVM.name, vm_type: selectedVM.type, status: selectedVM.status });
             if (d.success) {
@@ -2704,7 +2927,7 @@
     // disabled with these as tooltips; the handlers below are kept as the
     // single place to re-enable, and toast if something reaches them anyway.
     const CLONE_DISABLED_HINT = 'Cloning is not available yet';
-    const HIBERNATE_DISABLED_HINT = 'Hibernate is not available yet — it needs qemu-guest-agent inside the guest';
+    const HIBERNATE_DISABLED_HINT = 'Hibernate is only available for Libvirt VMs (via qemu-guest-agent)';
 
     async function cloneSelectedVM() {
         showToast('Unavailable', CLONE_DISABLED_HINT, 'warning');
@@ -2738,37 +2961,68 @@
     }
 
     async function hibernateSelectedVM() {
-        showToast('Unavailable', HIBERNATE_DISABLED_HINT, 'warning');
+        if (!selectedVM) return;
+        if (selectedVM.type !== 'libvirt') { showToast('Unavailable', HIBERNATE_DISABLED_HINT, 'warning'); return; }
+        if (!confirm('Hibernate ' + selectedVM.name + '?\nThe guest saves its memory to disk and powers off; it needs qemu-guest-agent running inside the guest. Start the VM again to resume.')) return;
+        await runLibvirtAction('hibernate', 'Hibernating');
+    }
+
+    // libvirt-only controls, routed to /api/vm/libvirt/<action>.
+    async function runLibvirtAction(action, label) {
+        if (!selectedVM) return false;
+        try {
+            const d = await postJSON('/api/vm/libvirt/' + action, { vm_name: selectedVM.name, vm_type: selectedVM.type });
+            if (d.success) { monitorOperation(d.operation_id); showToast(label, label + ' ' + selectedVM.name + '…', 'info', d.operation_id); setTimeout(refreshStatus, 3000); return true; }
+            showToast('Failed', d.error || (label + ' failed'), 'error');
+            return false;
+        } catch (e) { showToast('Error', e.message, 'error'); return false; }
+    }
+    function wakeupSelectedVM()  { return runLibvirtAction('wakeup', 'Waking up'); }
+    function resetSelectedVM()   { return runLibvirtAction('reset', 'Resetting'); }
+
+    // Action list shared by the action tags and the right-click menu:
+    // [icon, label, handler, color, disabledHint, danger]
+    function vmActionList(vm) {
+        const libvirt = vm.type === 'libvirt';
+        const st = vm.status;
+        const acts = [];
+        if (st === 'running') {
+            acts.push(['&#9208;', 'Pause', 'pauseSelectedVM', 'tag-amber']);
+            acts.push(['&#128260;', 'Reboot', 'rebootSelectedVM', 'tag-blue']);
+            if (libvirt) acts.push(['&#8635;', 'Reset', 'resetSelectedVM', 'tag-blue']);
+            acts.push(['&#128564;', 'Hibernate', 'hibernateSelectedVM', 'tag-gray', libvirt ? '' : HIBERNATE_DISABLED_HINT]);
+            acts.push(['&#9632;', 'Stop', 'stopSelectedVM', 'tag-gray']);
+        } else if (st === 'paused') {
+            acts.push(['&#9654;', 'Resume', 'resumeSelectedVM', 'tag-green']);
+            acts.push(['&#9632;', 'Stop', 'stopSelectedVM', 'tag-gray']);
+        } else if (libvirt && st === 'pmsuspended') {
+            acts.push(['&#9728;', 'Wake Up', 'wakeupSelectedVM', 'tag-green']);
+        } else if (libvirt && st === 'in shutdown') {
+            // Shutting down: nothing to offer until it reaches shut off.
+        } else {
+            // A VM only launches the way it was created (QEMU or Libvirt).
+            const sriovHint = sriovProvisioned ? '' : 'SR-IOV is not provisioned — provision Virtual Functions first';
+            acts.push(['&#9654;', 'Start (' + launchMethodLabel(vm) + ')', 'startSelectedVM', 'tag-green', sriovHint]);
+        }
+        return acts;
     }
 
     // ---- VM right-click / actions context menu ----
     function updateVMActionTags(vm) {
         const container = document.getElementById('vm-action-tags');
         if (!container) return;
-        const isRunning = vm.status === 'running';
-        const isPaused  = vm.status === 'paused';
 
         const tag = (icon, label, fn, colorClass, title, disabled) =>
             '<button class="vm-action-tag ' + colorClass + '"' +
             (disabled ? ' disabled' : ' onclick="' + fn + '()"') +
             (title ? ' title="' + title + '"' : '') + '>' + icon + ' ' + label + '</button>';
 
-        // Starting a VM needs a GPU VF; flag it up front when SR-IOV is off.
-        const startTitle = sriovProvisioned
-            ? '' : 'SR-IOV is not provisioned — provision Virtual Functions first';
-
         let html = '';
-        if (isRunning) {
-            html += tag('&#9208;', 'Pause',     'pauseSelectedVM',     'tag-amber');
-            html += tag('&#128260;', 'Reboot',   'rebootSelectedVM',    'tag-blue');
-            html += tag('&#128564;', 'Hibernate','hibernateSelectedVM', 'tag-gray', HIBERNATE_DISABLED_HINT, true);
-            html += tag('&#9632;',   'Stop',     'stopSelectedVM',      'tag-gray');
-        } else if (isPaused) {
-            html += tag('&#9654;', 'Resume', 'resumeSelectedVM', 'tag-green');
-            html += tag('&#9632;', 'Stop',   'stopSelectedVM',   'tag-gray');
-        } else {
-            html += tag('&#9654;', 'Start', 'startSelectedVM', 'tag-green', startTitle);
-        }
+        vmActionList(vm).forEach(([icon, label, fn, color, hint]) => {
+            // Start hints are advisory only; every other hint means unavailable.
+            const disabled = !!hint && !fn.startsWith('startSelectedVM');
+            html += tag(icon, label, fn, color, hint, disabled);
+        });
         html += tag('&#128203;', 'Clone',  'cloneSelectedVM',  'tag-blue', CLONE_DISABLED_HINT, true);
         html += tag('&#128465;', 'Delete', 'deleteSelectedVM', 'tag-red');
 
@@ -2784,27 +3038,17 @@
 
     function showVMContextMenu(e, vm) {
         const menu = document.getElementById('vm-context-menu');
-        const isRunning = vm.status === 'running';
-        const isPaused  = vm.status === 'paused';
 
         const item = (icon, label, fn, danger, disabledHint) =>
             '<div class="context-menu-item' + (danger ? ' danger' : '') +
             (disabledHint ? ' disabled" title="' + disabledHint + '"' : '" data-action="' + fn + '"') +
             '><span class="cm-icon">' + icon + '</span>' + label + '</div>';
 
-        let html = '<div class="context-menu-header">' + vm.name + '</div>';
+        let html = '<div class="context-menu-header">' + escapeHTML(vm.name) + ' ' + launchMethodBadgeHTML(vm) + '</div>';
 
-        if (isRunning) {
-            html += item('⏸', 'Pause',     'pauseSelectedVM');
-            html += item('🔄', 'Reboot', 'rebootSelectedVM');
-            html += item('😴', 'Hibernate', 'hibernateSelectedVM', false, HIBERNATE_DISABLED_HINT);
-            html += item('■', 'Stop',      'stopSelectedVM');
-        } else if (isPaused) {
-            html += item('▶', 'Resume',    'resumeSelectedVM');
-            html += item('■', 'Stop',      'stopSelectedVM');
-        } else {
-            html += item('▶', 'Start',     'startSelectedVM');
-        }
+        vmActionList(vm).forEach(([icon, label, fn, , hint, danger]) => {
+            html += item(icon, label, fn, danger, fn.startsWith('startSelectedVM') ? '' : hint);
+        });
 
         html += '<div class="context-menu-divider"></div>';
         html += item('📋', 'Clone',   'cloneSelectedVM', false, CLONE_DISABLED_HINT);
@@ -2873,16 +3117,42 @@
         finally { setButtonLoading(btn, false); }
     }
 
+    function showDiskFormatInfo() {
+        showToast('Disk Format', 'Libvirt (virsh) only supports qcow2, so the format is fixed.', 'info');
+    }
+
+    function openSRIOVResetBlockedModal(vms) {
+        const list = document.getElementById('sriov-reset-blocked-list');
+        list.innerHTML = vms.map(v => '<li><strong>' + escapeHTML(v.name) + '</strong> &mdash; '
+            + escapeHTML(v.installing ? 'installing' : (v.status || 'running'))
+            + (v.launch_method ? ' (' + (v.launch_method === 'libvirt' ? 'Libvirt' : 'QEMU') + ')' : '') + '</li>').join('');
+        document.getElementById('sriov-reset-blocked-modal').classList.add('active');
+    }
+    function closeSRIOVResetBlockedModal() {
+        document.getElementById('sriov-reset-blocked-modal').classList.remove('active');
+    }
+    function escapeHTML(s) {
+        return String(s).replace(/[&<>"']/g, c => ({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[c]));
+    }
+
     async function disableSRIOV() {
-        if (!confirm('Disable SR-IOV? This will stop all running VMs.')) return;
         const btn = event.target; setButtonLoading(btn, true);
         try {
+            // Fresh status rather than vmsCache, which is only refreshed every 5 s.
+            const st = await (await fetch('/api/status', { cache: 'no-store' })).json();
+            const active = (st.vms || []).filter(v =>
+                v.installing || ['running', 'paused', 'pmsuspended', 'in shutdown'].includes(v.status));
+            if (active.length) { openSRIOVResetBlockedModal(active); return; }
+
+            if (!confirm('Reset SR-IOV? This removes all Virtual Functions.')) return;
             const d = await postJSON('/api/sriov/disable', {});
             if (d.success) {
                 toggleSRIOVConfig();
                 monitorOperation(d.operation_id);
                 showToast('SR-IOV', 'Disable started', 'info', d.operation_id);
                 setTimeout(refreshSRIOVModalStatus, 4000);
+            } else if (d.running_vms) {
+                openSRIOVResetBlockedModal(d.running_vms);
             } else showToast('Failed', d.error || 'Failed to disable SR-IOV', 'error');
         } catch (e) { showToast('Error', e.message, 'error'); }
         finally { setButtonLoading(btn, false); }
@@ -2905,7 +3175,13 @@
             memory:      document.getElementById(osType + '-memory').value,
             cpus:        document.getElementById(osType + '-cpus').value,
             disk_format: document.getElementById(osType + '-disk-format').value,
+            launch_method: createLaunchMethod,
+            auto_launch:   true,
         };
+
+        if (osType === 'windows' && createLaunchMethod === 'libvirt') {
+            vmData.virtio_iso = document.getElementById('windows-virtio-iso').value.trim();
+        }
 
         // Proxy is Ubuntu-only and only sent when the checkbox is enabled
         if (osType === 'ubuntu' && document.getElementById('ubuntu-proxy-enabled').checked) {
@@ -2934,7 +3210,8 @@
             console.log('API response:', d);
             if (d.success) {
                 monitorOperation(d.operation_id);
-                showToast('Creating VM', 'Started: ' + vmData.vm_name, 'info', d.operation_id);
+                showToast('Creating VM', 'Started: ' + vmData.vm_name + ' (launches via '
+                    + (createLaunchMethod === 'libvirt' ? 'Libvirt' : 'QEMU') + ' when done)', 'info', d.operation_id);
                 closeCreateVMModal();
             }
             else {
@@ -2948,9 +3225,28 @@
         finally { setButtonLoading(btn, false); }
     }
 
-    const ADV_FIELDS = ['memory-size','cpu-cores','cpu-threads','cpu-assignment','disk-path',
+    const ADV_FIELDS = ['memory-size','cpu-cores','cpu-threads','vcpu-cpus','main-thread','disk-path',
                         'fullscreen','show-fps','max-outputs','blob','render-sync','hw-cursor',
-                        'input','display-mode','spice-port'];
+                        'keep-aspect-ratio','input','display-mode','spice-port'];
+
+    // Mirror launch-vm.sh: render_sync/hw_cursor only below QEMU 10,
+    // keep_aspect_ratio only from QEMU 10. Hidden fields keep their values.
+    function applyQemuVersionGating(major) {
+        major = parseInt(major) || 0;
+        const known = major > 0;
+        const ge10 = major >= 10;
+        document.querySelectorAll('#adv-gpu [data-qemu]').forEach(el => {
+            const want = el.dataset.qemu === 'ge10' ? ge10 : !ge10;
+            el.style.display = (!known || want) ? '' : 'none';
+        });
+        const info = document.getElementById('adv-qemu-version-info');
+        if (info) {
+            info.style.display = known ? '' : 'none';
+            info.innerHTML = '&#9432; Host QEMU ' + major + ': ' + (ge10
+                ? '<code>keep-aspect-ratio</code> is applied; Render Sync and HW Cursor are ignored.'
+                : 'Render Sync and HW Cursor are applied; <code>keep-aspect-ratio</code> needs QEMU 10+.');
+        }
+    }
 
     // Collect Advanced-tab values in the payload shape the backend expects.
     //
@@ -3049,12 +3345,21 @@
 
     function syncAdvancedVMId() { /* no-op placeholder */ }
 
-    async function refreshConnectorDisplays() {
+    let displaysFetchedAt = 0;
+    const DISPLAYS_CACHE_MS = 30000;
+
+    // Opening Advanced renders from the cache; only the Refresh button (force) re-scans.
+    async function refreshConnectorDisplays(force) {
+        if (force !== true && availableDisplays.length && Date.now() - displaysFetchedAt < DISPLAYS_CACHE_MS) {
+            updateConnectorFields();
+            return;
+        }
         try {
-            const r = await fetch('/api/displays');
+            const r = await fetch('/api/displays' + (force === true ? '?refresh=1' : ''));
             const d = await r.json();
             if (d.monitors && d.monitors.length) {
                 availableDisplays = d.monitors;
+                displaysFetchedAt = Date.now();
                 updateConnectorFields();
             }
         } catch (e) { /* ignore */ }
@@ -3119,14 +3424,15 @@
             }
             const r = await fetch(url);
             const d = await r.json();
-            if (d.error) { if (!silent) showToast('Error', d.error, 'error'); return; }
+            if (d.error) { if (!silent) showToast('Error', d.error, 'error'); return false; }
             const setVal = (id, v) => { if (v !== undefined && v !== null) { const el = document.getElementById(id); if (el) el.value = v; } };
             // OS Type comes from the master XML (windows/ubuntu); keep it in sync with the selected VM
             if (d.vm?.os_type) setVal('vm-os-type', d.vm.os_type.toLowerCase());
             setVal('adv-memory-size',    d.vm?.memory_size);
             setVal('adv-cpu-cores',      d.vm?.cpu_cores);
             setVal('adv-cpu-threads',    d.vm?.cpu_threads);
-            setVal('adv-cpu-assignment', d.vm?.cpu_assignment);
+            setVal('adv-vcpu-cpus',      d.vm?.vcpu_cpus);
+            setVal('adv-main-thread',    d.vm?.main_thread);
             // Template defaults never include disk_path, so a Reset can't
             // clobber the VM's real disk association.
             if (!useTemplate) setVal('adv-disk-path', d.vm?.disk_path);
@@ -3136,7 +3442,9 @@
             setVal('adv-blob',           d.display?.blob);
             setVal('adv-render-sync',    d.display?.render_sync);
             setVal('adv-hw-cursor',      d.display?.hw_cursor);
+            setVal('adv-keep-aspect-ratio', d.display?.keep_aspect_ratio || 'off');
             setVal('adv-input',          d.display?.input);
+            applyQemuVersionGating(d.qemu_major);
             // Mirror characterization values into the Basic settings too
             setVal('vm-basic-ram',       d.vm?.memory_size);
             setVal('vm-basic-cores',     d.vm?.cpu_cores);
@@ -3164,7 +3472,8 @@
             // Disable Auto Configure until user edits something
             const acBtn = document.getElementById('auto-configure-btn');
             if (acBtn) acBtn.disabled = true;
-        } catch (e) { if (!silent) showToast('Error', e.message, 'error'); }
+            return true;
+        } catch (e) { if (!silent) showToast('Error', e.message, 'error'); return false; }
     }
 
     function markAdvancedDirty() {
@@ -3173,9 +3482,9 @@
     }
 
     function clearVMAdvancedSettings(silent) {
-        ['adv-memory-size','adv-cpu-cores','adv-cpu-threads','adv-cpu-assignment','adv-disk-path','adv-max-outputs']
+        ['adv-memory-size','adv-cpu-cores','adv-cpu-threads','adv-vcpu-cpus','adv-main-thread','adv-disk-path','adv-max-outputs']
             .forEach(id => { const el = document.getElementById(id); if (el) el.value = ''; });
-        ['adv-fullscreen','adv-show-fps','adv-blob','adv-render-sync','adv-hw-cursor','adv-input']
+        ['adv-fullscreen','adv-show-fps','adv-blob','adv-render-sync','adv-hw-cursor','adv-keep-aspect-ratio','adv-input']
             .forEach(id => { const el = document.getElementById(id); if (el) el.value = ''; });
         // Clear connectors and hide section
         for (let i = 0; i < 4; i++) {
@@ -3188,27 +3497,36 @@
         if (!silent) showToast('Cleared', 'Advanced settings reset', 'info');
     }
 
-    // --- USB passthrough device rows -------------------------------------
-    function usbDeviceRowHTML(bus, port) {
-        const b = (bus || '').replace(/"/g, '&quot;');
-        const p = (port || '').replace(/"/g, '&quot;');
-        return '<div class="usb-device-row form-grid" style="grid-template-columns:1fr 1fr auto;align-items:end;gap:8px;margin-bottom:8px;">' +
+    // --- USB passthrough device rows (usb_devices/usb_device) -------------
+    const USB_TYPES = ['mouse', 'keyboard', 'audio', 'camera', 'storage', 'other'];
+
+    function usbDeviceRowHTML(dev) {
+        dev = dev || {};
+        const esc = v => escapeHTML(v || '');
+        const type = dev.type || 'other';
+        const typeOpts = USB_TYPES.concat(USB_TYPES.includes(type) ? [] : [type])
+            .map(t => '<option value="' + esc(t) + '"' + (t === type ? ' selected' : '') + '>' + esc(t) + '</option>').join('');
+        const field = (cls, label, ph, val) =>
             '<div class="form-group" style="margin:0;">' +
-                '<label class="form-label">USB Host Bus</label>' +
-                '<input type="text" class="form-control usb-hostbus" placeholder="e.g. 3" value="' + b + '">' +
-            '</div>' +
+                '<label class="form-label">' + label + '</label>' +
+                '<input type="text" class="form-control ' + cls + '" placeholder="' + ph + '" value="' + esc(val) + '">' +
+            '</div>';
+        return '<div class="usb-device-row form-grid" style="grid-template-columns:1fr 1fr 1fr 1fr auto;align-items:end;gap:8px;margin-bottom:8px;">' +
             '<div class="form-group" style="margin:0;">' +
-                '<label class="form-label">USB Host Port</label>' +
-                '<input type="text" class="form-control usb-hostport" placeholder="e.g. 2 or 1.4" value="' + p + '">' +
+                '<label class="form-label">Type</label>' +
+                '<select class="form-control usb-type">' + typeOpts + '</select>' +
             '</div>' +
+            field('usb-hostbus', 'Host Bus', 'e.g. 003', dev.hostbus) +
+            field('usb-hostport', 'Host Port (QEMU)', 'e.g. 1.4', dev.hostport) +
+            field('usb-hostdevice', 'Host Device (Libvirt)', 'e.g. 5', dev.hostdevice) +
             '<button class="btn btn-secondary" style="padding:7px 11px;" onclick="removeUSBDevice(this)" title="Remove device">&#10005;</button>' +
         '</div>';
     }
 
-    function addUSBDevice(bus, port) {
+    function addUSBDevice(dev) {
         const container = document.getElementById('adv-usb-devices');
         if (!container) return;
-        container.insertAdjacentHTML('beforeend', usbDeviceRowHTML(bus, port));
+        container.insertAdjacentHTML('beforeend', usbDeviceRowHTML(dev));
     }
 
     function removeUSBDevice(btn) {
@@ -3220,43 +3538,19 @@
         const container = document.getElementById('adv-usb-devices');
         if (!container) return;
         container.innerHTML = '';
-        (list || []).forEach(d => addUSBDevice(d.hostbus, d.hostport));
+        (list || []).forEach(d => addUSBDevice(d));
     }
 
     function collectUSBDevices() {
         const rows = document.querySelectorAll('#adv-usb-devices .usb-device-row');
         const devices = [];
         rows.forEach(r => {
-            const bus  = (r.querySelector('.usb-hostbus')?.value || '').trim();
-            const port = (r.querySelector('.usb-hostport')?.value || '').trim();
-            if (bus || port) devices.push({ hostbus: bus, hostport: port });
+            const v = cls => (r.querySelector(cls)?.value || '').trim();
+            const dev = { type: v('.usb-type'), hostbus: v('.usb-hostbus'),
+                          hostport: v('.usb-hostport'), hostdevice: v('.usb-hostdevice') };
+            if (dev.hostbus || dev.hostport || dev.hostdevice) devices.push(dev);
         });
         return devices;
-    }
-
-    async function launchLibvirt() {
-        const btn = event.target; setButtonLoading(btn, true);
-        try {
-            if (!await ensureSRIOVProvisioned()) return;
-            const d = await postJSON('/api/vm/launch/libvirt', {
-                domain:  document.getElementById('libvirt-domain').value,
-                display: document.getElementById('libvirt-display').value,
-                vm_name: document.getElementById('libvirt-vm-name').value,
-            });
-            if (d.success) { monitorOperation(d.operation_id); showToast('Launching', 'VM launch started', 'info', d.operation_id); }
-            else showToast('Failed', d.error || 'Failed to launch VM', 'error');
-        } catch (e) { showToast('Error', e.message, 'error'); }
-        finally { setButtonLoading(btn, false); }
-    }
-
-    async function setupLibvirt() {
-        const btn = event.target; setButtonLoading(btn, true);
-        try {
-            const d = await postJSON('/api/libvirt/setup', {});
-            if (d.success) { monitorOperation(d.operation_id); showToast('Setup', 'Libvirt setup started', 'info', d.operation_id); }
-            else showToast('Failed', d.error || 'Failed to setup libvirt', 'error');
-        } catch (e) { showToast('Error', e.message, 'error'); }
-        finally { setButtonLoading(btn, false); }
     }
 
     // Configure VM Workflow Functions
@@ -3296,8 +3590,8 @@
             })
             .catch(() => {});
 
-        // Fetch system CPU info and set max for CPU cores fields
-        fetch('/api/system/info')
+        // Fetch only the core count (the full system info runs lscpu/lspci/etc.)
+        fetch('/api/system/cpu-count')
             .then(r => r.json())
             .then(d => {
                 const maxCores = d.cpu_total_cores || 256;
@@ -3348,6 +3642,8 @@
         const vmName = document.getElementById('configuring-vm-name').textContent;
         if (!vmName || vmName === '\u2014') return;
         const vm = vmsCache[vmName];
+        const methodEl = document.getElementById('configuring-vm-method');
+        if (methodEl) methodEl.innerHTML = vm ? launchMethodBadgeHTML(vm) : '';
         setConfigFormLocked(!!(vm && vm.status === 'running'));
     }
 
@@ -3382,7 +3678,7 @@
         };
 
         vmConfigs[vmName] = {
-            launch_method: 'qemu',
+            launch_method: (vmsCache[vmName] && vmsCache[vmName].launch_method) || 'qemu',
             os_type: updates.os_type,
             disk_path: document.getElementById('vm-disk-path').value,
             mac_address: updates.mac_address,
@@ -3424,10 +3720,11 @@
         }
         listEl.innerHTML = names.map(name => {
             const cfg    = vmConfigs[name] || {};
-            const safe   = name.replace(/"/g, '&quot;');
+            const safe   = escapeHTML(name);
             const os     = (cfg.os_type || 'vm').toLowerCase();
             const icon   = os.includes('win') ? '🫟' : os.includes('ubuntu') ? '🐧' : '💻';
             const meta   = [
+                vmsCache[name] ? launchMethodLabel(vmsCache[name]) : null,
                 cfg.os_type ? cfg.os_type.toUpperCase() : null,
                 cfg.ram ? cfg.ram + ' MB' : null,
                 cfg.cpu_cores ? cfg.cpu_cores + ' cores' : null,
@@ -3435,8 +3732,8 @@
             ].filter(Boolean).join(' · ') || 'Saved configuration';
             return '<div class="import-item" data-config-name="' + safe + '">' +
                 '<div class="import-item-icon">' + icon + '</div>' +
-                '<div class="import-item-info"><div class="import-item-name">' + name + '</div>' +
-                '<div class="import-item-meta">' + meta + '</div></div>' +
+                '<div class="import-item-info"><div class="import-item-name">' + safe + '</div>' +
+                '<div class="import-item-meta">' + escapeHTML(meta) + '</div></div>' +
                 '<span style="color:var(--blue);font-weight:700;font-size:12px;">Open &#8594;</span>' +
                 '</div>';
         }).join('');
@@ -3562,8 +3859,15 @@
         setV('adv-memory-size',    g('memory_size'));
         setV('adv-cpu-cores',      g('cpu_cores'));
         setV('adv-cpu-threads',    g('cpu_threads'));
-        setV('adv-cpu-assignment', g('cpu_assignment'));
+        setV('adv-vcpu-cpus',      g('thread_affinity > vcpu_cpus') || g('cpu_assignment'));
+        setV('adv-main-thread',    g('thread_affinity > main_thread'));
         setV('adv-disk-path',      g('disk_path'));
+        renderUSBDevices(Array.from(vmEl.querySelectorAll('usb_devices > usb_device')).map(u => ({
+            type: u.getAttribute('type') || '',
+            hostbus:    (u.querySelector('hostbus')?.textContent || '').trim(),
+            hostport:   (u.querySelector('hostport')?.textContent || '').trim(),
+            hostdevice: (u.querySelector('hostdevice')?.textContent || '').trim(),
+        })));
 
         // Per-VM display_configuration (spice)
         const dispCfg = vmEl.querySelector('display_configuration');
@@ -3583,6 +3887,7 @@
         setV('adv-blob',        gm('blob'));
         setV('adv-render-sync', gm('render_sync'));
         setV('adv-hw-cursor',   gm('hw_cursor'));
+        setV('adv-keep-aspect-ratio', gm('keep_aspect_ratio'));
         setV('adv-input',       gm('input'));
 
         if (typeof updateConnectorFields === 'function') updateConnectorFields();
@@ -3681,6 +3986,7 @@
                     const desc = document.getElementById('log-desc-' + operationId);
                     if (desc) desc.textContent = icon + ' ' + op.description;
                     showToast(msg.status === 'completed' ? 'Completed' : 'Failed', op.description, msg.status === 'completed' ? 'success' : 'error');
+                    if (msg.status === 'completed' && op.next_operation_id) monitorOperation(op.next_operation_id);
                     if (msg.status !== 'completed') {
                         const out    = document.getElementById('log-output-' + operationId);
                         const toggle = document.getElementById('log-toggle-' + operationId);
@@ -3743,19 +4049,25 @@
         try {
             const r    = await fetch('/api/browse-files?path=' + encodeURIComponent(currentBrowserPath));
             const data = await r.json();
-            if (data.error) { list.innerHTML = '<div style="padding:40px;text-align:center;color:var(--red);">' + data.error + '</div>'; return; }
-            if (!data.items.length) { list.innerHTML = '<div style="padding:40px;text-align:center;color:#9ca3af;">Empty directory</div>'; return; }
+            if (data.error) { list.innerHTML = '<div style="padding:40px;text-align:center;color:var(--red);">' + escapeHTML(data.error) + '</div>'; return false; }
+            // The backend may redirect a disallowed or missing path to a default root.
+            if (data.current_path) {
+                currentBrowserPath = data.current_path;
+                document.getElementById('browser-current-path').value = currentBrowserPath;
+            }
+            if (!data.items.length) { list.innerHTML = '<div style="padding:40px;text-align:center;color:#9ca3af;">Empty directory</div>'; return true; }
             list.innerHTML = '';
             data.items.forEach(item => {
                 const el  = document.createElement('div');
                 const selectable = item.extension === '.iso' || ['.img', '.qcow2', '.qcow', '.raw'].includes(item.extension);
                 el.className = 'file-item' + (item.extension === '.iso' ? ' iso' : '');
                 const ico = item.type === 'directory' ? (item.name === '..' ? '⬆️' : '📁') : item.extension === '.iso' ? '💿' : selectable ? '💽' : '📄';
-                el.innerHTML = '<span class="file-icon">' + ico + '</span><div class="file-info"><span class="file-name">' + item.name + '</span><span class="file-size">' + item.size + '</span></div>';
+                el.innerHTML = '<span class="file-icon">' + ico + '</span><div class="file-info"><span class="file-name">' + escapeHTML(item.name) + '</span><span class="file-size">' + escapeHTML(item.size) + '</span></div>';
                 el.onclick = () => item.type === 'directory' ? loadDirectory(item.path) : (selectable ? selectFile(item.path) : null);
                 list.appendChild(el);
             });
-        } catch (e) { list.innerHTML = '<div style="padding:40px;text-align:center;color:var(--red);">Error: ' + e.message + '</div>'; }
+            return true;
+        } catch (e) { list.innerHTML = '<div style="padding:40px;text-align:center;color:var(--red);">Error: ' + escapeHTML(e.message) + '</div>'; return false; }
     }
 
     function navigateToParent() {
@@ -3786,7 +4098,7 @@
 
         const icons = { success: '✅', error: '❌', warning: '⚠️', info: 'ℹ️' };
         const toast = document.createElement('div');
-        toast.className = 'toast ' + (type || 'info') + (operationId ? ' clickable' : '');
+        toast.className = 'toast ' + type + (operationId ? ' clickable' : '');
 
         const safeTitle   = (title   || '').toString();
         const safeMessage = (message || '').toString();

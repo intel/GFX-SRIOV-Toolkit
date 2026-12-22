@@ -1,0 +1,7 @@
+# Third-party tool the guest scripts can use but the toolkit does not redistribute
+guest/windows/nircmd*.exe
+guest/windows/nircmd.zip
+# Guest-side output of screenshot.bat
+guest/windows/screenshot.png
+__pycache__/
+.pytest_cache/
