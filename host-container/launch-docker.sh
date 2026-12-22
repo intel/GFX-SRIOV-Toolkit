@@ -44,6 +44,17 @@ fi
 
 IMAGE_TAG="${IMAGE_TAG:-ubuntu24-$SESSION_TYPE}"
 
+# The desktop user the container runs as; under sudo, id -u would be root.
+HOST_UID="${SUDO_UID:-$(id -u)}"
+HOST_GID="${SUDO_GID:-$(id -g)}"
+if ! [[ "$HOST_UID" =~ ^[0-9]+$ && "$HOST_GID" =~ ^[0-9]+$ ]]; then
+	echo "Cannot determine the host user (uid '$HOST_UID', gid '$HOST_GID')"
+	exit 1
+fi
+if [[ "$HOST_UID" -eq 0 ]]; then
+	echo "Warning: running the container as root; launch from your desktop user (directly or via sudo) instead."
+fi
+
 # Resolves the PCI BDF backing a DRM node, to verify card/render pairing.
 resolve_bdf_for_drm_node() {
 	local sysfs_link
@@ -80,7 +91,7 @@ launch_instance() {
 
 	local session_args=()
 	if [[ "$SESSION_TYPE" == "wayland" ]]; then
-		local host_runtime_dir="${XDG_RUNTIME_DIR:-/run/user/$(id -u)}"
+		local host_runtime_dir="${XDG_RUNTIME_DIR:-/run/user/$HOST_UID}"
 		local wayland_display="${WAYLAND_DISPLAY:-wayland-0}"
 		local wayland_socket="$host_runtime_dir/$wayland_display"
 		[[ -S "$wayland_socket" ]] || { echo "Missing Wayland socket: $wayland_socket"; return 1; }
@@ -112,12 +123,17 @@ launch_instance() {
 	# PF) by default; VF_RENDER_NODE tells media apps which node to use.
 	# Optional: add -e START_OPENBOX=1 when using a free display like :1.
 	# Optional: add -e FORCE_SOFTWARE_GL=1 to force llvmpipe software rendering.
+	# Run as the host user (not root) so the Wayland socket and X11 SI:localuser auth match.
 	local docker_run_cmd=(
 		docker run "${rm_flag[@]}" "${run_mode[@]}"
 		--name "$container_name"
+		--user "$HOST_UID:$HOST_GID"
+		-e HOME=/tmp
 		"${session_args[@]}"
 		--device "$pf_render_node:$pf_render_node"
 		--device "$vf_render_node:$vf_render_node"
+		--group-add "$(stat -c %g "$pf_render_node")"
+		--group-add "$(stat -c %g "$vf_render_node")"
 		-e DRI_PRIME="$dri_prime"
 		-e ZE_AFFINITY_MASK=1
 		-e VF_RENDER_NODE="$vf_render_node"

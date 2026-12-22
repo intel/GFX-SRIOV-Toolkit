@@ -67,7 +67,7 @@ docker build \
   --build-arg USE_APT_PROXY="$USE_APT_PROXY" \
   --build-arg INSTALL_PROFILE="$INSTALL_PROFILE" \
   --build-arg EDGE_PPA_URL="$EDGE_PPA_URL" \
-  --build-arg EDGE_GPG_KEY_FILE="$EDGE_GPG_KEY_FILE" \
+  --build-arg EDGE_PPA_SIGNER_FILE="$EDGE_GPG_KEY_FILE" \
   --build-arg HTTP_PROXY="$HTTP_PROXY_ARG" \
   --build-arg HTTPS_PROXY="$HTTPS_PROXY_ARG" \
   --build-arg NO_PROXY="$NO_PROXY_ARG" \

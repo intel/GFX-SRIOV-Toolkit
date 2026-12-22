@@ -3,3 +3,5 @@ guest/windows/nircmd*.exe
 guest/windows/nircmd.zip
 # Guest-side output of screenshot.bat
 guest/windows/screenshot.png
+__pycache__/
+.pytest_cache/

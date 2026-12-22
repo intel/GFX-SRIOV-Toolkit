@@ -180,7 +180,7 @@ Environment overrides:
 | `PF_CARD_NODE` | `/dev/dri/card0` | Host display GPU's KMS node, also mapped into the container so DRI3 presentation works via the host X server. |
 | `DISPLAY` | `:0` | Host X display to render to (X11 only). |
 | `WAYLAND_DISPLAY` | `wayland-0` | Host Wayland socket name under `XDG_RUNTIME_DIR` (Wayland only). |
-| `XDG_RUNTIME_DIR` | `/run/user/$(id -u)` | Host runtime dir containing the Wayland socket, bind-mounted read-write (Wayland only). |
+| `XDG_RUNTIME_DIR` | `/run/user/<host uid>` | Host runtime dir containing the Wayland socket, bind-mounted read-write (Wayland only). |
 | `START_OPENBOX` | unset | Set to `1` to start an Openbox session inside the container (X11 only; only useful on a free/dedicated display). |
 | `FORCE_SOFTWARE_GL` | unset | Set to `1` to force Mesa's `llvmpipe` software renderer instead of hardware acceleration. |
 
@@ -234,8 +234,14 @@ The container's `CMD` (baked in via `build.sh`'s `DISPLAY_SERVER` arg as
 directly — `launch-docker.sh` starts the container with the matching
 entrypoint already selected at build time.
 
+The image runs as the non-root `ubuntu` user; `launch-docker.sh` runs it as
+the host user (`--user`, taken from `SUDO_UID`/`SUDO_GID` when launched via
+`sudo`, else `id -u`/`id -g`) and adds the render nodes' group.
+When run as root (`--user root`), the entrypoints also start a system dbus
+daemon and repair `/etc/machine-id`; otherwise the build-time machine-id is used.
+
 `start-host-x11.sh`:
-1. Sets up `XDG_RUNTIME_DIR`, `/etc/machine-id`, and a session dbus daemon.
+1. Sets up `XDG_RUNTIME_DIR`.
 2. Validates `DISPLAY` is set and the host's X11 socket is mounted at
    `/tmp/.X11-unix`.
 3. Warns if `/dev/dri` isn't mapped in (no hardware acceleration).
@@ -243,8 +249,7 @@ entrypoint already selected at build time.
    you can launch GUI/compute apps directly.
 
 `start-host-wayland.sh`:
-1. Sets up `/etc/machine-id` and a session dbus daemon.
-2. Validates `XDG_RUNTIME_DIR`/`WAYLAND_DISPLAY` are set and the host's
+1. Validates `XDG_RUNTIME_DIR`/`WAYLAND_DISPLAY` are set and the host's
    Wayland socket is mounted at `$XDG_RUNTIME_DIR/$WAYLAND_DISPLAY`.
-3. Warns if `/dev/dri` isn't mapped in (no hardware acceleration).
-4. Drops into `/bin/bash` so you can launch GUI/compute apps directly.
+2. Warns if `/dev/dri` isn't mapped in (no hardware acceleration).
+3. Drops into `/bin/bash` so you can launch GUI/compute apps directly.

@@ -21,16 +21,19 @@ if [[ -z "${XDG_RUNTIME_DIR:-}" ]]; then
   exit 1
 fi
 
-mkdir -p /run/dbus
+# The image runs as non-root; the system bus and machine-id fixup need root.
+if [[ $EUID -eq 0 ]]; then
+  mkdir -p /run/dbus
 
-# Ensure /etc/machine-id exists and contains a valid 32-char hex ID.
-if [[ ! -f /etc/machine-id ]] || ! [[ "$(tr -d '\n' < /etc/machine-id 2>/dev/null)" =~ ^[0-9a-f]{32}$ ]]; then
-  rm -f /etc/machine-id
-  dbus-uuidgen --ensure=/etc/machine-id
-fi
+  # Ensure /etc/machine-id exists and contains a valid 32-char hex ID.
+  if [[ ! -f /etc/machine-id ]] || ! [[ "$(tr -d '\n' < /etc/machine-id 2>/dev/null)" =~ ^[0-9a-f]{32}$ ]]; then
+    rm -f /etc/machine-id
+    dbus-uuidgen --ensure=/etc/machine-id
+  fi
 
-if [[ ! -S /run/dbus/system_bus_socket ]]; then
-  dbus-daemon --system --fork --nopidfile
+  if [[ ! -S /run/dbus/system_bus_socket ]]; then
+    dbus-daemon --system --fork --nopidfile
+  fi
 fi
 
 # Render to the host compositor via forwarded WAYLAND_DISPLAY and its socket.

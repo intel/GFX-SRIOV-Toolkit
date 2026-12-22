@@ -4,6 +4,7 @@
 <html lang="en">
 <head>
     <meta charset="UTF-8">
+    <meta name="csrf-token" content="{{ csrf_token }}">
     <meta name="viewport" content="width=device-width, initial-scale=1.0">
     <title>VM Manager — Intel GPU SR-IOV</title>
     <style>
@@ -1721,6 +1722,22 @@
 <script>
     'use strict';
 
+    // Send the per-process CSRF token on every state-changing request.
+    (function () {
+        const token = document.querySelector('meta[name="csrf-token"]').content;
+        const nativeFetch = window.fetch.bind(window);
+        window.fetch = function (input, init) {
+            init = init || {};
+            const method = (init.method || (input instanceof Request ? input.method : 'GET')).toUpperCase();
+            if (method !== 'GET' && method !== 'HEAD') {
+                const headers = new Headers(init.headers || (input instanceof Request ? input.headers : undefined));
+                headers.set('X-CSRF-Token', token);
+                init = Object.assign({}, init, { headers: headers });
+            }
+            return nativeFetch(input, init);
+        };
+    })();
+
     let statusInterval;
     let selectedVMName = null;
     let selectedVM     = null;
@@ -2685,8 +2702,8 @@
             const osClass   = isUbuntu ? 'ubuntu' : isWindows ? 'windows' : 'other';
             const osIcon    = isUbuntu ? '🐧' : isWindows ? '🫟' : '💻';
             const sel       = vm.name === selectedVMName ? 'selected' : '';
-            const safe      = vm.name.replace(/"/g, '&quot;');
-            return '<div class="vm-list-item ' + sel + '" data-vm-name="' + safe + '"><div class="vm-os-icon ' + osClass + '">' + osIcon + '</div><div class="vm-item-info"><div class="vm-item-name">' + vm.name + '</div><div class="vm-item-meta"><span class="vm-status-dot ' + (isRunning ? 'running' : 'stopped') + '"></span><span class="vm-item-type">' + statusSummary(vm) + ' · ' + launchMethodLabel(vm) + '</span></div></div></div>';
+            const safe      = escapeHTML(vm.name);
+            return '<div class="vm-list-item ' + sel + '" data-vm-name="' + safe + '"><div class="vm-os-icon ' + osClass + '">' + osIcon + '</div><div class="vm-item-info"><div class="vm-item-name">' + safe + '</div><div class="vm-item-meta"><span class="vm-status-dot ' + (isRunning ? 'running' : 'stopped') + '"></span><span class="vm-item-type">' + statusSummary(vm) + ' · ' + launchMethodLabel(vm) + '</span></div></div></div>';
         }).join('');
         list.querySelectorAll('.vm-list-item').forEach(el => {
             el.addEventListener('click', function () {
@@ -3027,7 +3044,7 @@
             (disabledHint ? ' disabled" title="' + disabledHint + '"' : '" data-action="' + fn + '"') +
             '><span class="cm-icon">' + icon + '</span>' + label + '</div>';
 
-        let html = '<div class="context-menu-header">' + vm.name + ' ' + launchMethodBadgeHTML(vm) + '</div>';
+        let html = '<div class="context-menu-header">' + escapeHTML(vm.name) + ' ' + launchMethodBadgeHTML(vm) + '</div>';
 
         vmActionList(vm).forEach(([icon, label, fn, , hint, danger]) => {
             html += item(icon, label, fn, danger, fn.startsWith('startSelectedVM') ? '' : hint);
@@ -3485,7 +3502,7 @@
 
     function usbDeviceRowHTML(dev) {
         dev = dev || {};
-        const esc = v => String(v || '').replace(/"/g, '&quot;');
+        const esc = v => escapeHTML(v || '');
         const type = dev.type || 'other';
         const typeOpts = USB_TYPES.concat(USB_TYPES.includes(type) ? [] : [type])
             .map(t => '<option value="' + esc(t) + '"' + (t === type ? ' selected' : '') + '>' + esc(t) + '</option>').join('');
@@ -3703,7 +3720,7 @@
         }
         listEl.innerHTML = names.map(name => {
             const cfg    = vmConfigs[name] || {};
-            const safe   = name.replace(/"/g, '&quot;');
+            const safe   = escapeHTML(name);
             const os     = (cfg.os_type || 'vm').toLowerCase();
             const icon   = os.includes('win') ? '🫟' : os.includes('ubuntu') ? '🐧' : '💻';
             const meta   = [
@@ -3715,8 +3732,8 @@
             ].filter(Boolean).join(' · ') || 'Saved configuration';
             return '<div class="import-item" data-config-name="' + safe + '">' +
                 '<div class="import-item-icon">' + icon + '</div>' +
-                '<div class="import-item-info"><div class="import-item-name">' + name + '</div>' +
-                '<div class="import-item-meta">' + meta + '</div></div>' +
+                '<div class="import-item-info"><div class="import-item-name">' + safe + '</div>' +
+                '<div class="import-item-meta">' + escapeHTML(meta) + '</div></div>' +
                 '<span style="color:var(--blue);font-weight:700;font-size:12px;">Open &#8594;</span>' +
                 '</div>';
         }).join('');
@@ -4032,7 +4049,12 @@
         try {
             const r    = await fetch('/api/browse-files?path=' + encodeURIComponent(currentBrowserPath));
             const data = await r.json();
-            if (data.error) { list.innerHTML = '<div style="padding:40px;text-align:center;color:var(--red);">' + data.error + '</div>'; return false; }
+            if (data.error) { list.innerHTML = '<div style="padding:40px;text-align:center;color:var(--red);">' + escapeHTML(data.error) + '</div>'; return false; }
+            // The backend may redirect a disallowed or missing path to a default root.
+            if (data.current_path) {
+                currentBrowserPath = data.current_path;
+                document.getElementById('browser-current-path').value = currentBrowserPath;
+            }
             if (!data.items.length) { list.innerHTML = '<div style="padding:40px;text-align:center;color:#9ca3af;">Empty directory</div>'; return true; }
             list.innerHTML = '';
             data.items.forEach(item => {
@@ -4040,12 +4062,12 @@
                 const selectable = item.extension === '.iso' || ['.img', '.qcow2', '.qcow', '.raw'].includes(item.extension);
                 el.className = 'file-item' + (item.extension === '.iso' ? ' iso' : '');
                 const ico = item.type === 'directory' ? (item.name === '..' ? '⬆️' : '📁') : item.extension === '.iso' ? '💿' : selectable ? '💽' : '📄';
-                el.innerHTML = '<span class="file-icon">' + ico + '</span><div class="file-info"><span class="file-name">' + item.name + '</span><span class="file-size">' + item.size + '</span></div>';
+                el.innerHTML = '<span class="file-icon">' + ico + '</span><div class="file-info"><span class="file-name">' + escapeHTML(item.name) + '</span><span class="file-size">' + escapeHTML(item.size) + '</span></div>';
                 el.onclick = () => item.type === 'directory' ? loadDirectory(item.path) : (selectable ? selectFile(item.path) : null);
                 list.appendChild(el);
             });
             return true;
-        } catch (e) { list.innerHTML = '<div style="padding:40px;text-align:center;color:var(--red);">Error: ' + e.message + '</div>'; return false; }
+        } catch (e) { list.innerHTML = '<div style="padding:40px;text-align:center;color:var(--red);">Error: ' + escapeHTML(e.message) + '</div>'; return false; }
     }
 
     function navigateToParent() {

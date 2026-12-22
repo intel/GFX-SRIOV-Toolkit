@@ -3,6 +3,8 @@
 # VM Manager Web UI - Flask Backend
 
 import os
+import sys
+import ipaddress
 import json
 import subprocess  # nosec B404 - only argv-list calls without a shell are made
 import threading
@@ -10,6 +12,9 @@ import time
 import shlex
 import socket
 import functools
+import hmac
+import secrets
+from urllib.parse import urlparse
 from flask import Flask, render_template, request, jsonify, Response
 from datetime import datetime
 import re
@@ -20,6 +25,71 @@ import xml.etree.ElementTree as ET  # nosec B405
 from defusedxml import ElementTree as DefusedET
 
 app = Flask(__name__)
+
+UI_PORT = 5000
+
+# ---------------------------------------------------------------------------
+# Browser-to-UI protection. The API runs sudo commands and has no login, so it
+# must not be reachable by a web page the operator happens to open (cross-site
+# request) or through DNS rebinding. Every request needs an allowed Host header;
+# state-changing requests also need a matching Origin/Referer (when sent) and
+# the per-process token that the served page sends in X-CSRF-Token.
+# ---------------------------------------------------------------------------
+CSRF_TOKEN = secrets.token_urlsafe(32)
+STATE_CHANGING_METHODS = ('POST', 'PUT', 'PATCH', 'DELETE')
+
+
+def is_unspecified_address(value):
+    """True for a wildcard bind address such as the IPv4 or IPv6 'any' address."""
+    try:
+        return ipaddress.ip_address(value.strip('[]')).is_unspecified
+    except ValueError:
+        return False
+
+
+def build_allowed_hosts():
+    """Host header values (host:port, lower case) that may talk to this UI."""
+    names = ['127.0.0.1', 'localhost', '[::1]']
+    bind_host = os.environ.get('SRIOV_UI_HOST', '').strip()
+    if bind_host and not is_unspecified_address(bind_host):
+        names.append(f'[{bind_host}]' if ':' in bind_host and not bind_host.startswith('[') else bind_host)
+    extra = [h.strip() for h in os.environ.get('SRIOV_UI_ALLOWED_HOSTS', '').split(',') if h.strip()]
+    allowed = set()
+    for name in names + extra:
+        name = name.lower()
+        if not re.search(r':\d+$', name):
+            name = f'{name}:{UI_PORT}'
+        allowed.add(name)
+        # Browsers omit the default port from Host and Origin (e.g. behind an HTTPS proxy).
+        if name.endswith((':80', ':443')):
+            allowed.add(name.rsplit(':', 1)[0])
+    return allowed
+
+
+ALLOWED_HOSTS = build_allowed_hosts()
+
+
+@app.before_request
+def guard_browser_requests():
+    host = (request.host or '').lower()
+    if host not in ALLOWED_HOSTS:
+        return jsonify({'success': False, 'error': 'Host not allowed'}), 403
+    if request.method not in STATE_CHANGING_METHODS:
+        return None
+    origin = request.headers.get('Origin')
+    referer = request.headers.get('Referer')
+    if origin is not None:
+        origin_host = urlparse(origin).netloc.lower() if origin != 'null' else ''
+    elif referer:
+        origin_host = urlparse(referer).netloc.lower()
+    else:
+        origin_host = host
+    if origin_host not in ALLOWED_HOSTS:
+        return jsonify({'success': False, 'error': 'Cross-origin request rejected'}), 403
+    sent = request.headers.get('X-CSRF-Token', '')
+    if not hmac.compare_digest(sent.encode('utf-8'), CSRF_TOKEN.encode('utf-8')):
+        return jsonify({'success': False, 'error': 'Missing or invalid CSRF token'}), 403
+    return None
 
 
 def xauthority_env_args():
@@ -92,6 +162,16 @@ def parse_pid(value):
 def resolve_tool(name):
     """Absolute path of an executable found on PATH, or the bare name if it is not found."""
     return shutil.which(name) or name
+
+
+def is_loopback_host(host):
+    """True for 'localhost' or a loopback IP literal."""
+    if host == 'localhost':
+        return True
+    try:
+        return ipaddress.ip_address(host).is_loopback
+    except ValueError:
+        return False
 
 
 def allow_root_x_access(env=None):
@@ -229,6 +309,36 @@ def find_available_port(start_port, end_port):
     return None
 
 
+REDACTED = '***'
+_SECRET_WORDS = r'(?:password|passwd|pwd|passphrase|secret|token|api[-_]?key|credential|private[-_]?key)'
+_VALUE = r'''(?:'[^']*'|"[^"]*"|\S+)'''
+# Order matters: URL and user:pass@ credentials first, then KEY=value, then --flag value.
+SECRET_PATTERNS = (
+    (re.compile(r'(://)[^/\s@]+@'), r'\1' + REDACTED + '@'),
+    (re.compile(r'(?<![\w@/.:-])[\w.~%+-]+:[^\s/@]+@(?=[\w\[])'), REDACTED + '@'),
+    (re.compile(r'(?i)(authorization:\s*(?:bearer|basic)\s+)\S+'), r'\1' + REDACTED),
+    (re.compile(r'(?i)(\b[\w.-]*' + _SECRET_WORDS + r'[\w.-]*\s*=\s*)' + _VALUE), r'\1' + REDACTED),
+    (re.compile(r'(?i)((?<!\S)--?[\w-]*' + _SECRET_WORDS + r'[\w-]*\s+)(?!-)' + _VALUE), r'\1' + REDACTED),
+)
+
+
+def redact_secrets(text):
+    """Mask URL credentials, proxy user:pass@, and password/token/secret/key values in a command or output line."""
+    if not isinstance(text, str):
+        return text
+    for pattern, replacement in SECRET_PATTERNS:
+        text = pattern.sub(replacement, text)
+    return text
+
+
+def public_operation(op):
+    """Copy of an operation record that is safe to return to the browser."""
+    shown = dict(op)
+    shown['command'] = redact_secrets(shown.get('command'))
+    shown['output'] = [redact_secrets(line) for line in list(shown.get('output', []))]
+    return shown
+
+
 def get_next_operation_id():
     global operation_id_counter
     with operation_lock:
@@ -250,7 +360,7 @@ def run_command_async(operation_id, command, description, on_success=None):
         'description': description,
         'output': [],
         'start_time': datetime.now().isoformat(),
-        'command': description if callable(command) else shlex.join(command)
+        'command': redact_secrets(description if callable(command) else shlex.join(command))
     }
 
     def execute():
@@ -742,7 +852,7 @@ def get_active_vms():
 def index():
     """Serve the main UI page"""
     ensure_master_config_ready()
-    return render_template('index.html')
+    return render_template('index.html', csrf_token=CSRF_TOKEN)
 
 
 @app.route('/api/system/cpu-count')
@@ -1947,7 +2057,7 @@ def libvirt_check():
 def get_operation_status(operation_id):
     """Get status of a specific operation"""
     if operation_id in operations:
-        return jsonify(operations[operation_id])
+        return jsonify(public_operation(operations[operation_id]))
     return jsonify({'error': 'Operation not found'}), 404
 
 
@@ -1966,7 +2076,7 @@ def stream_operation_output(operation_id):
             # Send new output lines
             if last_line < len(op['output']):
                 for line in op['output'][last_line:]:
-                    yield f"data: {json.dumps({'type': 'output', 'line': line})}\n\n"
+                    yield f"data: {json.dumps({'type': 'output', 'line': redact_secrets(line)})}\n\n"
                 last_line = len(op['output'])
 
             # Send status updates
@@ -1997,30 +2107,56 @@ def list_operations():
     })
 
 
+BROWSE_DEFAULT_ROOT = '/data/vm-images'
+BROWSE_EXTENSIONS = ('.iso', '.img', '.qcow2', '.qcow', '.raw')  # the only types the file picker can select
+BROWSE_MAX_ENTRIES = 1000
+
+
+def browse_roots():
+    """Directories the file picker may list: VM images, the user's home, and SRIOV_UI_BROWSE_ROOTS (colon separated)."""
+    roots = [BROWSE_DEFAULT_ROOT, '/home/user', os.path.expanduser('~')]
+    roots += [r for r in os.environ.get('SRIOV_UI_BROWSE_ROOTS', '').split(os.pathsep) if r.startswith(os.sep)]
+    return [os.path.realpath(r) for r in roots]
+
+
+def browse_path_allowed(real_path, roots):
+    """True when real_path (already resolved) is a root or inside one."""
+    for root in roots:
+        try:
+            if os.path.commonpath([real_path, root]) == root:
+                return True
+        except ValueError:
+            continue
+    return False
+
+
 @app.route('/api/browse-files')
 def browse_files():
     """Browse files in a directory (for ISO selection)"""
-    path = request.args.get('path', '/data/vm-images')
-
-    # Virtual/kernel filesystems that should never be browsed
-    SKIP_PATHS = {'/proc', '/sys', '/dev', '/run', '/snap'}
+    path = request.args.get('path', BROWSE_DEFAULT_ROOT)
 
     try:
-        # Sanitize path to prevent directory traversal
-        path = os.path.abspath(path)
+        roots = browse_roots()
+        if '\x00' in path:
+            return jsonify({'error': 'Invalid path'}), 400
 
-        # Fall back to filesystem root if path doesn't exist
-        if not os.path.exists(path):
-            path = '/'
+        # Resolve symlinks first so a link cannot lead out of the allowed roots.
+        # A path outside the roots (or missing) falls back to the default root.
+        path = os.path.realpath(os.path.abspath(path))
+        if (not browse_path_allowed(path, roots) or not os.path.exists(path)
+                or any(p.startswith('.') for p in path.split(os.sep) if p)):
+            path = os.path.realpath(BROWSE_DEFAULT_ROOT)
+            if not browse_path_allowed(path, roots) or not os.path.isdir(path):
+                return jsonify({'error': 'No browsable directory is available'}), 403
 
         if not os.path.isdir(path):
             return jsonify({'error': 'Not a directory'}), 400
 
         items = []
 
-        # Add parent directory link when not at filesystem root
-        if path != '/':
-            parent_dir = os.path.dirname(path)
+        # Add a parent link only when the parent is still inside an allowed root
+        parent_dir = os.path.dirname(path)
+        if parent_dir != path and browse_path_allowed(parent_dir, roots):
             items.append({
                 'name': '..',
                 'path': parent_dir,
@@ -2028,14 +2164,20 @@ def browse_files():
                 'size': ''
             })
 
-        # List directory contents
+        # List directory contents (hidden entries and non-image files are not shown)
         for item in sorted(os.listdir(path)):
-            item_path = os.path.join(path, item)
-            if item_path in SKIP_PATHS:
+            if item.startswith('.'):
                 continue
+            if len(items) >= BROWSE_MAX_ENTRIES:
+                break
+            item_path = os.path.join(path, item)
             try:
-                stat_info = os.stat(item_path)
                 is_dir = os.path.isdir(item_path)
+                if not browse_path_allowed(os.path.realpath(item_path), roots):
+                    continue
+                if not is_dir and os.path.splitext(item)[1].lower() not in BROWSE_EXTENSIONS:
+                    continue
+                stat_info = os.stat(item_path)
 
                 # For files, show size
                 size = ''
@@ -3021,15 +3163,183 @@ def update_vm_config():
         return jsonify({'success': False, 'error': str(e)}), 500
 
 
+DOMAIN_XML_MAX_BYTES = 256 * 1024
+QEMU_NS = '{http://libvirt.org/schemas/domain/qemu/1.0}'
+# Host paths that a domain defined through the UI may reference.
+DOMAIN_FILE_ROOTS = ('/data/vm-images', '/home/user')
+DOMAIN_FIRMWARE_ROOTS = ('/usr/share/OVMF', '/usr/share/qemu', '/usr/share/edk2',
+                         '/var/lib/libvirt/qemu/nvram') + DOMAIN_FILE_ROOTS
+DOMAIN_CHANNEL_ROOTS = ('/tmp', '/var/lib/libvirt/qemu')  # nosec B108 - allow-list prefix of the guest-agent socket, nothing is created here
+DOMAIN_EMULATORS = ('/usr/bin/qemu-system-x86_64', '/usr/bin/qemu-kvm', '/usr/libexec/qemu-kvm')
+DOMAIN_SAFE_CHAR_TYPES = ('pty', 'spicevmc', 'spiceport', 'null', 'vc', 'unix')
+QEMU_ARG_RULES = {
+    '-device': re.compile(r'e1000,[A-Za-z0-9_=,.:-]+'),
+    '-netdev': re.compile(r'user,[A-Za-z0-9_=,.:-]+'),
+    '-cpu': re.compile(r'[A-Za-z0-9_=,.:-]+'),
+    '-display': re.compile(r'(gtk|sdl|spice-app|egl-headless|none)(,[A-Za-z0-9_=.:+-]+)*'),
+}
+
+
+def path_under(path, roots):
+    """True when path (absolute, symlinks resolved) is inside one of roots."""
+    if not isinstance(path, str) or not path.startswith('/') or '\x00' in path:
+        return False
+    real = os.path.realpath(path)
+    for root in roots:
+        real_root = os.path.realpath(root)
+        if real == real_root or real.startswith(real_root + os.sep):
+            return True
+    return False
+
+
+def pci_address_is_intel(addr):
+    """Intel VF check from sysfs; a device that is not present yet cannot be judged and is allowed."""
+    try:
+        domain, bus, slot, func = (int(addr.get(k, ''), 16) for k in ('domain', 'bus', 'slot', 'function'))
+    except ValueError:
+        return False
+    vendor = f'/sys/bus/pci/devices/{domain:04x}:{bus:02x}:{slot:02x}.{func:x}/vendor'
+    try:
+        with open(vendor, encoding='ascii') as handle:
+            return handle.read().strip().lower() == '0x8086'
+    except OSError:
+        return True
+
+
+def validate_domain_xml(xml):
+    """Return None when the domain XML only uses what the UI itself generates, else a reason.
+
+    Conservative allow-list: anything that could reach host files, host devices
+    or arbitrary QEMU options is refused.
+    """
+    if not isinstance(xml, str) or not xml.strip():
+        return 'XML content required'
+    if len(xml.encode('utf-8')) > DOMAIN_XML_MAX_BYTES:
+        return f'XML is larger than {DOMAIN_XML_MAX_BYTES // 1024} KiB'
+    try:
+        root = DefusedET.fromstring(xml)
+    except Exception as e:  # defusedxml raises its own exception types for entity attacks
+        return f'XML parse error: {e}'
+    if root.tag != 'domain':
+        return 'Root element must be <domain>'
+    if root.get('type') not in ('kvm', 'qemu'):
+        return "Domain type must be 'kvm' or 'qemu'"
+    name = root.findtext('name')
+    if not is_valid_existing_vm_name(name):
+        return 'Invalid VM name in <name>'
+
+    def local(el):
+        return el.tag.split('}')[-1] if isinstance(el.tag, str) else ''
+
+    # <metadata> carries tool-specific namespaces (for example libosinfo) and no behaviour.
+    in_metadata = {id(d) for m in root.findall('metadata') for d in m.iter()}
+
+    for el in root.iter():
+        if not isinstance(el.tag, str) or id(el) in in_metadata:
+            continue
+        tag = el.tag
+        if el.tag.startswith('{') and not tag.startswith(QEMU_NS):
+            return f'Unsupported XML namespace in <{local(el)}>'
+        if tag == 'filesystem':
+            return '<filesystem> passthrough is not allowed'
+        if tag in ('kernel', 'initrd', 'dtb', 'shim', 'script'):
+            return f'<{tag}> is not allowed'
+        if tag == 'emulator' and (el.text or '').strip() not in DOMAIN_EMULATORS:
+            return '<emulator> must be the system QEMU binary'
+        if tag in ('loader', 'nvram'):
+            if not path_under((el.text or '').strip(), DOMAIN_FIRMWARE_ROOTS):
+                return f'<{tag}> path is outside the allowed firmware directories'
+            template = el.get('template')
+            if template and not path_under(template, DOMAIN_FIRMWARE_ROOTS):
+                return '<nvram> template is outside the allowed firmware directories'
+        elif tag == 'disk':
+            if el.get('type', 'file') != 'file':
+                return "<disk> type must be 'file'"
+            for sub in el.iter():
+                if sub.tag == 'backingStore' and sub.get('type', 'file') not in ('file', None):
+                    return "<backingStore> type must be 'file'"
+                if sub.tag == 'source':
+                    if any(sub.get(a) is not None for a in ('dev', 'dir', 'protocol', 'pool', 'volume')):
+                        return '<disk> source must be a plain file'
+                    if sub.get('file') is not None and not path_under(sub.get('file'), DOMAIN_FILE_ROOTS):
+                        return '<disk> source file is outside /data/vm-images and /home/user'
+        elif tag == 'hostdev':
+            kind = el.get('type')
+            if el.get('mode', 'subsystem') != 'subsystem' or kind not in ('pci', 'usb'):
+                return '<hostdev> must be a PCI or USB subsystem device'
+            addr = el.find('source/address')
+            if addr is None:
+                return '<hostdev> needs a <source><address>'
+            if kind == 'pci' and not pci_address_is_intel(addr.attrib):
+                return '<hostdev> PCI device is not an Intel device'
+        elif tag in ('serial', 'console', 'parallel', 'channel', 'smartcard', 'redirdev'):
+            ctype = el.get('type')
+            if tag == 'smartcard' or ctype not in DOMAIN_SAFE_CHAR_TYPES:
+                return f'<{tag}> type {ctype!r} is not allowed'
+            src = el.find('source')
+            if ctype == 'unix' and (src is None or not path_under(src.get('path'), DOMAIN_CHANNEL_ROOTS)):
+                return f'<{tag}> socket path is not allowed'
+        elif tag == 'tpm':
+            backend = el.find('backend')
+            if backend is not None and backend.get('type') not in (None, 'emulator'):
+                return '<tpm> passthrough is not allowed'
+        elif tag == 'rng':
+            backend = el.find('backend')
+            if backend is not None and (backend.text or '').strip() not in ('', '/dev/urandom', '/dev/random', '/dev/hwrng'):
+                return '<rng> backend is not allowed'
+        elif tag == 'audio' and el.get('type') == 'file':
+            return '<audio> type file is not allowed'
+        elif tag.startswith(QEMU_NS):
+            kind = tag[len(QEMU_NS):]
+            if kind not in ('commandline', 'arg', 'env', 'override', 'device', 'frontend', 'property'):
+                return f'<qemu:{kind}> is not allowed'
+            if kind == 'env' and el.get('name') not in ('DISPLAY', 'XAUTHORITY'):
+                return '<qemu:env> may only set DISPLAY or XAUTHORITY'
+
+    # qemu:arg values come in flag/value pairs from a short list the UI emits.
+    for cmdline in root.findall(f'{QEMU_NS}commandline'):
+        args = [a.get('value', '') for a in cmdline.findall(f'{QEMU_NS}arg')]
+        if len(args) % 2:
+            return '<qemu:commandline> needs flag/value pairs'
+        for flag, value in zip(args[0::2], args[1::2]):
+            rule = QEMU_ARG_RULES.get(flag)
+            if rule is None or not rule.fullmatch(value):
+                return f'<qemu:commandline> argument {flag} is not allowed'
+    return None
+
+
 @app.route('/api/vm/xml', methods=['POST'])
 def update_vm_xml():
     """Update VM domain XML directly"""
+    if request.content_length and request.content_length > 2 * DOMAIN_XML_MAX_BYTES:
+        return jsonify({'success': False, 'error': 'Request body too large'}), 413
     data = request.json
     vm_name = data.get('vm_name')
     xml = data.get('xml')
 
     if not vm_name or not xml:
         return jsonify({'success': False, 'error': 'VM name and XML required'}), 400
+
+    problem = validate_domain_xml(xml)
+    if problem:
+        return jsonify({'success': False, 'error': problem}), 400
+    # `virsh define` picks the domain from the XML, so it must be the one the editor opened.
+    try:
+        root = DefusedET.fromstring(xml)
+    except Exception as e:
+        return jsonify({'success': False, 'error': f'Invalid XML: {e}'}), 400
+    xml_name = (root.findtext('name') or '').strip()
+    xml_uuid = (root.findtext('uuid') or '').strip().lower()
+    if root.tag != 'domain' or xml_name != vm_name:
+        return jsonify({'success': False,
+                        'error': f'The XML defines domain "{xml_name}", not "{vm_name}"; '
+                                 'renaming or replacing another domain is not allowed here.'}), 400
+    current_uuid = (run_virsh(['domuuid', vm_name]) or '').strip().lower()
+    if not current_uuid:
+        return jsonify({'success': False, 'error': f'Domain "{vm_name}" is not defined'}), 404
+    if xml_uuid and xml_uuid != current_uuid:
+        return jsonify({'success': False,
+                        'error': f'The XML UUID {xml_uuid} does not match domain "{vm_name}" ({current_uuid}).'}), 400
 
     try:
         # Write XML to temp file
@@ -3719,6 +4029,17 @@ if __name__ == '__main__':
     # Warm caches so the first Configure -> Advanced open doesn't pay for subprocess probes.
     threading.Thread(target=get_qemu_major_version, daemon=True).start()
 
-    # Loopback and no Werkzeug debugger by default: the API runs sudo commands.
-    app.run(host=os.environ.get('SRIOV_UI_HOST', '127.0.0.1'), port=5000,
-            debug=os.environ.get('SRIOV_UI_DEBUG') == '1', threaded=True)
+    # Loopback and no Werkzeug debugger by default: the API runs sudo commands
+    # and has no authentication.
+    host = os.environ.get('SRIOV_UI_HOST', '127.0.0.1')
+    debug = os.environ.get('SRIOV_UI_DEBUG') == '1'
+    if not is_loopback_host(host):
+        if debug:
+            sys.exit('Refusing to expose the Werkzeug debugger on a non-loopback address.')
+        if os.environ.get('SRIOV_UI_ALLOW_UNAUTHENTICATED_REMOTE') != '1':
+            sys.exit(f'Refusing to listen on {host}: the UI has no authentication. Keep the default '
+                     '127.0.0.1 and use an SSH tunnel (ssh -L 5000:127.0.0.1:5000 <host>), or set '
+                     'SRIOV_UI_ALLOW_UNAUTHENTICATED_REMOTE=1 behind an access-controlled proxy.')
+        print(f'WARNING: listening on {host} without authentication; anyone who can reach it can run '
+              'privileged host operations.')
+    app.run(host=host, port=UI_PORT, debug=debug, threaded=True)

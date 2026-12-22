@@ -3,7 +3,7 @@
 # Copyright (c) 2026 Intel Corporation
 set -euo pipefail
 
-export XDG_RUNTIME_DIR="${XDG_RUNTIME_DIR:-/tmp/runtime-root}"
+export XDG_RUNTIME_DIR="${XDG_RUNTIME_DIR:-/tmp/xdg-runtime}"
 export XDG_SESSION_TYPE=x11
 
 # Default to hardware acceleration. Set FORCE_SOFTWARE_GL=1 to force llvmpipe.
@@ -18,16 +18,19 @@ fi
 mkdir -p "$XDG_RUNTIME_DIR"
 chmod 700 "$XDG_RUNTIME_DIR"
 
-mkdir -p /run/dbus
+# The image runs as non-root; the system bus and machine-id fixup need root.
+if [[ $EUID -eq 0 ]]; then
+  mkdir -p /run/dbus
 
-# Ensure /etc/machine-id exists and contains a valid 32-char hex ID.
-if [[ ! -f /etc/machine-id ]] || ! [[ "$(tr -d '\n' < /etc/machine-id 2>/dev/null)" =~ ^[0-9a-f]{32}$ ]]; then
-  rm -f /etc/machine-id
-  dbus-uuidgen --ensure=/etc/machine-id
-fi
+  # Ensure /etc/machine-id exists and contains a valid 32-char hex ID.
+  if [[ ! -f /etc/machine-id ]] || ! [[ "$(tr -d '\n' < /etc/machine-id 2>/dev/null)" =~ ^[0-9a-f]{32}$ ]]; then
+    rm -f /etc/machine-id
+    dbus-uuidgen --ensure=/etc/machine-id
+  fi
 
-if [[ ! -S /run/dbus/system_bus_socket ]]; then
-  dbus-daemon --system --fork --nopidfile
+  if [[ ! -S /run/dbus/system_bus_socket ]]; then
+    dbus-daemon --system --fork --nopidfile
+  fi
 fi
 
 # Render to host X server via forwarded DISPLAY and X11 socket.
